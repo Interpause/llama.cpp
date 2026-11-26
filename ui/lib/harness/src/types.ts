@@ -69,6 +69,8 @@ export interface ToolResult {
 
 export interface Tool {
   definition: ToolDefinition;
+  /** Adjacent calls of parallel tools in one turn run at the same time. */
+  parallel?: boolean;
   /** Run the call. Reject with an AbortError to end the run, with any other error to report it to the model. */
   execute(call: ToolCall, context: ToolContext): Promise<ToolResult>;
 }

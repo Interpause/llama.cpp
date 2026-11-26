@@ -397,4 +397,76 @@ describe("createHarness", () => {
     expect(types(events)).toEqual(["turn_start", "timings", "message", "turn_end", "done"]);
     expect(last(events)).toEqual({ reason: "complete", timings: { predicted_n: 3 }, type: "done" });
   });
+
+  it("runs adjacent parallel tools concurrently and keeps call order in history", async () => {
+    const started: string[] = [];
+
+    let releaseSlow!: () => void;
+
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const slow: Tool = {
+      ...tool("slow", async (_call, context) => {
+        started.push("slow");
+        context.update("working");
+        await slowGate;
+
+        return { content: "slow done" };
+      }),
+      parallel: true,
+    };
+    const fast: Tool = {
+      ...tool("fast", async () => {
+        started.push("fast");
+        setTimeout(releaseSlow, 5);
+
+        return { content: "fast done" };
+      }),
+      parallel: true,
+    };
+    const { client, requests } = scriptedClient([[callEvent("slow", "fast")], []]);
+    const events = await collect(client, [slow, fast]);
+
+    expect(started).toEqual(["slow", "fast"]);
+    expect(results(events).map((event) => event.toolCall.function.name)).toEqual(["fast", "slow"]);
+    expect(requests[1].messages.slice(1)).toEqual([
+      {
+        content: undefined,
+        role: "assistant",
+        tool_calls: [
+          { function: { arguments: "{}", name: "slow" }, id: "call_0", type: "function" },
+          { function: { arguments: "{}", name: "fast" }, id: "call_1", type: "function" },
+        ],
+      },
+      { content: "slow done", role: "tool", tool_call_id: "call_0" },
+      { content: "fast done", role: "tool", tool_call_id: "call_1" },
+    ]);
+  });
+
+  it("aborts an in-flight parallel batch when signal fires", async () => {
+    const controller = new AbortController();
+    const waitForever: Tool = {
+      ...tool(
+        "wait",
+        (_call, context) =>
+          new Promise<ToolResult>((_, reject) => {
+            context.signal?.addEventListener("abort", () =>
+              reject(new DOMException("Aborted", "AbortError")),
+            );
+          }),
+      ),
+      parallel: true,
+    };
+    const { client } = scriptedClient([[callEvent("wait", "wait")]]);
+    const runPromise = collect(client, [waitForever], undefined, controller.signal);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+
+    const events = await runPromise;
+
+    expect(last(events)).toMatchObject({ reason: "aborted" });
+    expect(results(events)).toEqual([]);
+  });
 });

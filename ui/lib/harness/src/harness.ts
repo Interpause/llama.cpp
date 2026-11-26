@@ -287,6 +287,24 @@ async function* run(
         break;
       }
 
+      if (toolsByName.get(toolCall.function.name)?.parallel) {
+        let end = i + 1;
+
+        while (end < toolCalls.length && toolsByName.get(toolCalls[end].function.name)?.parallel) end++;
+
+        const completed = yield* runParallelBatch(toolCalls.slice(i, end), toolsByName, signal, totals, stats, history);
+
+        if (!completed) {
+          yield done("aborted");
+
+          return;
+        }
+
+        i = end - 1;
+
+        continue;
+      }
+
       yield { toolCall, type: "tool_call" };
 
       const tool = toolsByName.get(toolCall.function.name);
@@ -400,4 +418,134 @@ async function* run(
 
     turn++;
   }
+}
+
+interface BatchEntry {
+  toolCall: ToolCall;
+  startedAt: number;
+  start: number;
+  end: number;
+  aborted: boolean;
+  result?: ToolResult;
+}
+
+/**
+ * Runs calls of parallel tools at the same time. Each result is yielded as it lands, the history gets them in call
+ * order. Returns false when the run was aborted.
+ */
+async function* runParallelBatch(
+  batch: ToolCall[],
+  toolsByName: Map<string, Tool>,
+  signal: AbortSignal | undefined,
+  totals: RunTimings,
+  stats: TurnStats,
+  history: Message[],
+): AsyncGenerator<HarnessEvent, boolean> {
+  const entries: BatchEntry[] = batch.map((toolCall) => ({
+    aborted: false,
+    end: 0,
+    start: performance.now(),
+    startedAt: Date.now(),
+    toolCall,
+  }));
+  const updates = new Map<string, string>();
+  const finished: BatchEntry[] = [];
+
+  let wake: (() => void) | undefined;
+
+  const notify = () => {
+    wake?.();
+    wake = undefined;
+  };
+
+  for (const toolCall of batch) yield { toolCall, type: "tool_call" };
+
+  for (const entry of entries) {
+    const tool = toolsByName.get(entry.toolCall.function.name)!;
+
+    Promise.resolve()
+      .then(() =>
+        tool.execute(entry.toolCall, {
+          signal,
+          update: (content) => {
+            updates.set(entry.toolCall.id, content);
+            notify();
+          },
+        }),
+      )
+      .then(
+        (result) => {
+          entry.result = result;
+        },
+        (error) => {
+          if (isAbortError(error)) entry.aborted = true;
+          else entry.result = { content: `Error: ${errorMessage(error)}`, isError: true };
+        },
+      )
+      .finally(() => {
+        entry.end = performance.now();
+        finished.push(entry);
+        notify();
+      });
+  }
+
+  let reported = 0;
+
+  signal?.addEventListener("abort", notify, { once: true });
+
+  try {
+    while (reported < entries.length) {
+      const pending = [...updates];
+
+      updates.clear();
+
+      for (const [id, content] of pending) {
+        yield { content, toolCall: batch.find((call) => call.id === id)!, type: "tool_update" };
+      }
+
+      if (signal?.aborted || entries.some((entry) => entry.aborted)) return false;
+
+      const entry = finished.shift();
+
+      if (!entry) {
+        if (updates.size === 0) await new Promise<void>((resolve) => (wake = resolve));
+
+        continue;
+      }
+
+      const result = entry.result!;
+      const durationMs = Math.round(result.durationMs ?? entry.end - entry.start);
+      const timing: ToolCallTiming = {
+        duration_ms: durationMs,
+        endedAt: Date.now(),
+        id: entry.toolCall.id,
+        name: entry.toolCall.function.name,
+        startedAt: entry.startedAt,
+        success: !result.isError,
+      };
+
+      totals.toolCalls.push(timing);
+      totals.toolCallsCount++;
+      totals.toolsMs += durationMs;
+      stats.toolCalls.push(timing);
+      stats.toolsMs += durationMs;
+      reported++;
+
+      yield { result, skipped: false, toolCall: entry.toolCall, type: "tool_result" };
+    }
+  } finally {
+    signal?.removeEventListener("abort", notify);
+  }
+
+  for (const entry of entries) {
+    const result = entry.result!;
+
+    history.push({
+      content: result.parts?.length ? [{ text: result.content, type: "text" }, ...result.parts] : result.content,
+      role: "tool",
+      tool_call_id: entry.toolCall.id,
+    });
+  }
+
+  return true;
 }
