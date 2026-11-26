@@ -367,11 +367,18 @@ export { getToolArgNames, getToolDisplay, getToolUi } from './tool-ui';
 
 export { getChatCommands } from './chat-commands';
 export {
+	autoCompactionCut,
 	canCompactMessages,
 	compactionCut,
 	compactionTokensBefore,
+	estimateMessageTokens,
 	lastContextBearingMessage,
-	sliceAtLastCompaction
+	parseAutoCompactionThreshold,
+	resolveMinRemainingTokens,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	sliceHarnessMessages,
+	type AutoCompactionThreshold
 } from './compaction';
 
 // Sandbox tool definition

@@ -221,6 +221,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
+				defaultValue: COMPACTION.DEFAULT_AUTO_THRESHOLD,
+				help: 'Auto-compact when remaining context hits or falls below this limit. Enter a decimal/percent for remaining share (e.g. 0.2, 20%) or remaining tokens (e.g. 8192, 16k, 1m). Blank or 0 disables.',
+				key: SETTINGS_KEYS.AUTO_COMPACTION_THRESHOLD,
+				label: 'Auto-compaction threshold',
+				placeholder: '0',
+				type: SettingsFieldType.INPUT
+			},
+			{
 				defaultValue: false,
 				help: 'When copying a message with text attachments, combine them into a single plain text string instead of a special format that can be pasted back as attachments.',
 				key: SETTINGS_KEYS.COPY_TEXT_ATTACHMENTS_AS_PLAIN_TEXT,

@@ -1,6 +1,15 @@
+import type { Message } from '@ggml-org/llama-harness';
 import { COMPACTION } from '#lib/constants/index.ts';
-import { MessageRole, MessageType } from '#lib/enums/index.ts';
-import type { DatabaseMessage } from '#lib/types/index.ts';
+import { AttachmentType, MessageRole, MessageType } from '#lib/enums/index.ts';
+import type { DatabaseMessage, DatabaseMessageExtra } from '#lib/types/index.ts';
+
+export type AutoCompactionThreshold =
+	| { kind: 'percent'; value: number }
+	| { kind: 'tokens'; value: number };
+
+const AUTO_THRESHOLD_REGEX = /^(\d+(?:\.\d+)?|\.\d+)\s*(%|k|m)?$/;
+const MEDIA_TOKEN_ESTIMATE = 1000;
+const CHARS_PER_TOKEN_ESTIMATE = 4;
 
 /** Whether a message belongs to the prefix every request keeps first. */
 function isPrefix(message: DatabaseMessage): boolean {
@@ -141,4 +150,245 @@ export function lastContextBearingMessage(
 	}
 
 	return undefined;
+}
+
+/**
+ * Parses the auto-compaction remaining-context threshold setting.
+ * Blank or 0 disables; decimals in (0, 1) or `<n>%` denote remaining share;
+ * integers >= 1 or `<n>k` / `<n>m` (base 1000) denote remaining tokens.
+ */
+export function parseAutoCompactionThreshold(raw: unknown): AutoCompactionThreshold | null {
+	if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+
+	const normalized = String(raw).trim().toLowerCase();
+
+	if (!normalized) return null;
+
+	const match = normalized.match(AUTO_THRESHOLD_REGEX);
+
+	if (!match) return null;
+
+	const n = Number(match[1]);
+	const unit = match[2];
+
+	if (!Number.isFinite(n) || n <= 0) return null;
+
+	if (unit === '%') return n < 100 ? { kind: 'percent', value: n } : null;
+
+	if (unit === 'k') return { kind: 'tokens', value: Math.round(n * 1000) };
+
+	if (unit === 'm') return { kind: 'tokens', value: Math.round(n * 1_000_000) };
+
+	if (n < 1) return { kind: 'percent', value: n * 100 };
+
+	return { kind: 'tokens', value: Math.round(n) };
+}
+
+/** Resolves the minimum remaining tokens before auto-compaction fires, or null if disabled/invalid. */
+export function resolveMinRemainingTokens(
+	threshold: AutoCompactionThreshold | null,
+	contextTotal: number | null
+): number | null {
+	if (!threshold || !contextTotal || contextTotal <= 0) return null;
+
+	const minRemaining =
+		threshold.kind === 'percent'
+			? Math.round((threshold.value / 100) * contextTotal)
+			: threshold.value;
+
+	if (minRemaining <= 0 || minRemaining >= contextTotal) return null;
+
+	return minRemaining;
+}
+
+/**
+ * Whether auto-compaction should trigger before the next request, including an
+ * anti-loop hysteresis guard against the previous post-compaction watermark.
+ */
+export function shouldAutoCompact(params: {
+	contextTotal: number | null;
+	lastCompactUsed?: number | null;
+	threshold: AutoCompactionThreshold | null;
+	usedTokens: number;
+}): boolean {
+	const { contextTotal, lastCompactUsed, threshold, usedTokens } = params;
+	const minRemaining = resolveMinRemainingTokens(threshold, contextTotal);
+
+	if (minRemaining === null || contextTotal === null) return false;
+
+	if (contextTotal - usedTokens > minRemaining) return false;
+
+	if (lastCompactUsed != null) {
+		const hysteresis = Math.max(
+			COMPACTION.AUTO_HYSTERESIS_MIN,
+			Math.round(contextTotal * COMPACTION.AUTO_HYSTERESIS_RATIO)
+		);
+
+		if (usedTokens < lastCompactUsed + hysteresis) return false;
+	}
+
+	return true;
+}
+
+export interface TokenEstimatableMessage {
+	content?: unknown;
+	extra?: DatabaseMessageExtra[];
+	reasoning_content?: string;
+	reasoningContent?: string;
+	role: string;
+	tool_calls?: unknown;
+	toolCalls?: string;
+	type?: string;
+}
+
+function estimateTextTokens(text: string): number {
+	return text.length > 0 ? Math.ceil(text.length / CHARS_PER_TOKEN_ESTIMATE) : 0;
+}
+
+function estimateContentTokens(content: unknown): number {
+	if (typeof content === 'string') return estimateTextTokens(content);
+
+	if (!Array.isArray(content)) return 0;
+
+	let tokens = 0;
+
+	for (const part of content) {
+		if (!part || typeof part !== 'object') continue;
+
+		const typed = part as { text?: unknown; type?: unknown };
+
+		if (typed.type === 'text' && typeof typed.text === 'string') {
+			tokens += estimateTextTokens(typed.text);
+		} else {
+			tokens += MEDIA_TOKEN_ESTIMATE;
+		}
+	}
+
+	return tokens;
+}
+
+/** Conservative token estimate for a chat or harness message including attachments. */
+export function estimateMessageTokens(message: TokenEstimatableMessage): number {
+	let tokens = estimateContentTokens(message.content);
+
+	const reasoning = message.reasoningContent ?? message.reasoning_content;
+
+	if (typeof reasoning === 'string') tokens += estimateTextTokens(reasoning);
+
+	if (typeof message.toolCalls === 'string') {
+		tokens += estimateTextTokens(message.toolCalls);
+	} else if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+		tokens += estimateTextTokens(JSON.stringify(message.tool_calls));
+	}
+
+	for (const extra of message.extra ?? []) {
+		if (
+			extra.type === AttachmentType.TEXT ||
+			extra.type === AttachmentType.CONTEXT ||
+			extra.type === AttachmentType.LEGACY_CONTEXT
+		) {
+			tokens += estimateTextTokens(extra.content ?? '');
+		} else if (extra.type === AttachmentType.PDF) {
+			tokens += extra.images?.length
+				? extra.images.length * MEDIA_TOKEN_ESTIMATE
+				: estimateTextTokens(extra.content ?? '');
+		} else {
+			tokens += MEDIA_TOKEN_ESTIMATE;
+		}
+	}
+
+	return tokens;
+}
+
+function messageStepStarts<T extends { role: string; type?: string }>(
+	messages: readonly T[]
+): number[] {
+	const starts: number[] = [];
+
+	messages.forEach((m, i) => {
+		if (
+			m.role === MessageRole.SYSTEM ||
+			m.type === MessageType.ROOT ||
+			m.type === MessageType.COMPACTION ||
+			m.role === MessageRole.TOOL
+		) {
+			return;
+		}
+
+		starts.push(i);
+	});
+
+	return starts;
+}
+
+/**
+ * Auto-compaction cut that caps preserved steps at `preserve` and shrinks `kept`
+ * down to 0 if needed so an oversized tail step is folded instead of looping.
+ */
+export function autoCompactionCut<T extends TokenEstimatableMessage>(
+	view: readonly T[],
+	preserve: number,
+	contextTotal: number,
+	minRemaining: number,
+	knownUsedTokens?: number
+): { cut: number; kept: number } | null {
+	const starts = messageStepStarts(view);
+
+	if (starts.length === 0) return null;
+
+	const weights = view.map((m) => estimateMessageTokens(m));
+	const estTotal = weights.reduce((sum, w) => sum + w, 0);
+	const scale = knownUsedTokens && knownUsedTokens > 0 && estTotal > 0 ? knownUsedTokens / estTotal : 1;
+
+	let prefixTokens = 0;
+
+	for (let i = 0; i < starts[0]; i++) {
+		prefixTokens += weights[i] * scale;
+	}
+
+	const summaryBudget = Math.min(
+		COMPACTION.AUTO_SUMMARY_BUDGET_MAX,
+		Math.round(contextTotal * COMPACTION.AUTO_SUMMARY_BUDGET_RATIO)
+	);
+	const targetTailBudget = Math.max(0, contextTotal - minRemaining - summaryBudget - prefixTokens);
+
+	let kept = Math.min(Math.max(0, preserve), starts.length - 1);
+
+	while (kept > 0) {
+		const tailStart = starts[starts.length - kept];
+		let tailTokens = 0;
+
+		for (let i = tailStart; i < view.length; i++) {
+			tailTokens += weights[i] * scale;
+		}
+
+		if (tailTokens <= targetTailBudget) break;
+
+		kept--;
+	}
+
+	const folded = starts.length - kept;
+
+	return {
+		cut: kept > 0 ? starts[folded] : view.length,
+		kept
+	};
+}
+
+/** Rebuilds an in-memory harness message list with a framed summary and preserved tail. */
+export function sliceHarnessMessages(
+	messages: readonly Message[],
+	cut: number,
+	kept: number,
+	summary: string
+): Message[] {
+	const starts = messageStepStarts(messages);
+	const firstStep = starts[0] ?? messages.length;
+	const prefix = messages.slice(0, firstStep).filter((m) => m.role === MessageRole.SYSTEM);
+	const framedSummary: Message = {
+		content: COMPACTION.CONTEXT_TEMPLATE.replace(COMPACTION.SUMMARY_PLACEHOLDER, () => summary),
+		role: MessageRole.USER
+	};
+
+	return [...prefix, framedSummary, ...(kept > 0 ? messages.slice(cut) : [])];
 }

@@ -2,10 +2,15 @@ import { COMPACTION } from '#lib/constants/index.ts';
 import { MessageRole, MessageType } from '#lib/enums/index.ts';
 import type { DatabaseMessage } from '#lib/types/index.ts';
 import {
+	autoCompactionCut,
 	canCompactMessages,
 	compactionCut,
 	compactionTokensBefore,
-	sliceAtLastCompaction
+	parseAutoCompactionThreshold,
+	resolveMinRemainingTokens,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	sliceHarnessMessages
 } from '#lib/utils/index.ts';
 import { describe, expect, it } from 'vitest';
 
@@ -283,5 +288,140 @@ describe('compactionTokensBefore', () => {
 		const node = makeCompactionNode('c1', 'summary');
 
 		expect(compactionTokensBefore([earlier, node], node)).toBe(2800);
+	});
+});
+
+describe('parseAutoCompactionThreshold', () => {
+	it('returns null for blank, zero, or invalid inputs', () => {
+		expect(parseAutoCompactionThreshold('')).toBeNull();
+		expect(parseAutoCompactionThreshold('   ')).toBeNull();
+		expect(parseAutoCompactionThreshold('0')).toBeNull();
+		expect(parseAutoCompactionThreshold(0)).toBeNull();
+		expect(parseAutoCompactionThreshold('0%')).toBeNull();
+		expect(parseAutoCompactionThreshold('0k')).toBeNull();
+		expect(parseAutoCompactionThreshold('-5')).toBeNull();
+		expect(parseAutoCompactionThreshold('100%')).toBeNull();
+		expect(parseAutoCompactionThreshold('abc')).toBeNull();
+		expect(parseAutoCompactionThreshold('16kb')).toBeNull();
+	});
+
+	it('parses decimals in (0, 1) and percentages as percent remaining', () => {
+		expect(parseAutoCompactionThreshold('0.2')).toEqual({ kind: 'percent', value: 20 });
+		expect(parseAutoCompactionThreshold('.75')).toEqual({ kind: 'percent', value: 75 });
+		expect(parseAutoCompactionThreshold('20%')).toEqual({ kind: 'percent', value: 20 });
+		expect(parseAutoCompactionThreshold('12.5 %')).toEqual({ kind: 'percent', value: 12.5 });
+	});
+
+	it('parses unitless >= 1 and k/m suffixes (base 1000) as tokens remaining', () => {
+		expect(parseAutoCompactionThreshold('1')).toEqual({ kind: 'tokens', value: 1 });
+		expect(parseAutoCompactionThreshold('8192')).toEqual({ kind: 'tokens', value: 8192 });
+		expect(parseAutoCompactionThreshold('16k')).toEqual({ kind: 'tokens', value: 16000 });
+		expect(parseAutoCompactionThreshold('4.5K')).toEqual({ kind: 'tokens', value: 4500 });
+		expect(parseAutoCompactionThreshold('1m')).toEqual({ kind: 'tokens', value: 1_000_000 });
+		expect(parseAutoCompactionThreshold('1.5 M')).toEqual({ kind: 'tokens', value: 1_500_000 });
+	});
+});
+
+describe('resolveMinRemainingTokens & shouldAutoCompact', () => {
+	it('ignores thresholds >= contextTotal', () => {
+		expect(resolveMinRemainingTokens({ kind: 'tokens', value: 32000 }, 16000)).toBeNull();
+		expect(resolveMinRemainingTokens({ kind: 'tokens', value: 16000 }, 16000)).toBeNull();
+		expect(
+			shouldAutoCompact({
+				contextTotal: 16000,
+				threshold: { kind: 'tokens', value: 32000 },
+				usedTokens: 15000
+			})
+		).toBe(false);
+	});
+
+	it('triggers when remaining hits or falls below threshold', () => {
+		const threshold = { kind: 'percent', value: 20 } as const;
+
+		expect(shouldAutoCompact({ contextTotal: 10000, threshold, usedTokens: 7999 })).toBe(false);
+		expect(shouldAutoCompact({ contextTotal: 10000, threshold, usedTokens: 8000 })).toBe(true);
+		expect(shouldAutoCompact({ contextTotal: 10000, threshold, usedTokens: 9000 })).toBe(true);
+	});
+
+	it('suppresses re-triggering until usage grows by hysteresis beyond lastCompactUsed', () => {
+		const threshold = { kind: 'tokens', value: 2000 } as const;
+
+		expect(
+			shouldAutoCompact({
+				contextTotal: 20000,
+				lastCompactUsed: 18500,
+				threshold,
+				usedTokens: 19000
+			})
+		).toBe(false);
+		expect(
+			shouldAutoCompact({
+				contextTotal: 20000,
+				lastCompactUsed: 18500,
+				threshold,
+				usedTokens: 19524
+			})
+		).toBe(true);
+	});
+});
+
+describe('autoCompactionCut & sliceHarnessMessages', () => {
+	it('keeps up to preserve steps when they fit within budget', () => {
+		const view = [
+			makeMessage('s1', MessageRole.SYSTEM, 'sys', MessageType.SYSTEM),
+			makeMessage('u1', MessageRole.USER, 'first'),
+			makeMessage('a1', MessageRole.ASSISTANT, 'reply1'),
+			makeMessage('u2', MessageRole.USER, 'second'),
+			makeMessage('a2', MessageRole.ASSISTANT, 'reply2')
+		];
+
+		expect(autoCompactionCut(view, 2, 10000, 2000)).toEqual({ cut: 3, kept: 2 });
+	});
+
+	it('shrinks kept down to 0 when an oversized step sits in the tail', () => {
+		const huge = 'x'.repeat(28000);
+		const view = [
+			makeMessage('u1', MessageRole.USER, 'first'),
+			makeMessage('a1', MessageRole.ASSISTANT, 'reply1'),
+			makeMessage('u2', MessageRole.USER, 'second'),
+			makeMessage('a2', MessageRole.ASSISTANT, huge)
+		];
+
+		expect(autoCompactionCut(view, 2, 8000, 1000)).toEqual({ cut: 4, kept: 0 });
+	});
+
+	it('returns null when no steps exist', () => {
+		expect(autoCompactionCut([], 2, 8000, 1000)).toBeNull();
+		expect(
+			autoCompactionCut(
+				[makeMessage('s1', MessageRole.SYSTEM, 'sys', MessageType.SYSTEM)],
+				2,
+				8000,
+				1000
+			)
+		).toBeNull();
+	});
+
+	it('slices harness messages with system prefix, framed summary, and kept tail', () => {
+		const messages = [
+			{ content: 'sys', role: 'system' as const },
+			{ content: 'old q', role: 'user' as const },
+			{ content: 'old a', role: 'assistant' as const },
+			{ content: 'recent q', role: 'user' as const }
+		];
+
+		const keptOne = sliceHarnessMessages(messages, 3, 1, 'summary text');
+
+		expect(keptOne).toHaveLength(3);
+		expect(keptOne[0]).toEqual({ content: 'sys', role: 'system' });
+		expect(keptOne[1].role).toBe('user');
+		expect(keptOne[1].content).toContain('summary text');
+		expect(keptOne[2]).toEqual({ content: 'recent q', role: 'user' });
+
+		const keptZero = sliceHarnessMessages(messages, 4, 0, 'summary text');
+
+		expect(keptZero).toHaveLength(2);
+		expect(keptZero[0]).toEqual({ content: 'sys', role: 'system' });
+		expect(keptZero[1].content).toContain('summary text');
 	});
 });

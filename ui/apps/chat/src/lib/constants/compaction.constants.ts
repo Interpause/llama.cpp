@@ -4,7 +4,12 @@ import { CONVERSATION_ID_SEPARATOR } from './stream.constants';
 const SUMMARY_PLACEHOLDER = '{{SUMMARY}}';
 
 export const COMPACTION = {
+	AUTO_HYSTERESIS_MIN: 1024,
+	AUTO_HYSTERESIS_RATIO: 0.05,
+	AUTO_SUMMARY_BUDGET_MAX: 2048,
+	AUTO_SUMMARY_BUDGET_RATIO: 0.08,
 	CONTEXT_TEMPLATE: `This conversation was compacted. Summary of the earlier exchange:\n\n${SUMMARY_PLACEHOLDER}`,
+	DEFAULT_AUTO_THRESHOLD: '',
 	// Steps a compaction keeps as written: a user message, or an assistant
 	// message with its tool results.
 	DEFAULT_PRESERVED_STEPS: 10,
