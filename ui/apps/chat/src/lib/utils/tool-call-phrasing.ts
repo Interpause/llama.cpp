@@ -34,6 +34,12 @@ const chatToolResolver: ToolCallResolver = (call) => {
 				target: fileNameFromPath(toolCallPath(call))
 			};
 
+		case BuiltInTool.BROWSER_RUN_SUBAGENT:
+			return {
+				phrasing: TOOL_CALL_PHRASING[call.name],
+				target: stringArg(call.args(), 'description') ?? stringArg(call.args(), 'prompt')
+			};
+
 		case BuiltInTool.BROWSER_SEARCH_CHATS: {
 			const byMatches = call.args()?.by_matches;
 			const matches = Array.isArray(byMatches)

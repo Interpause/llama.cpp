@@ -40,6 +40,13 @@ export const TOOL_CALL_PHRASING: Readonly<Record<string, ToolCallPhrasing>> = {
 		present: 'Running',
 		summary: ToolCallSummaryKind.SCRIPT
 	},
+	[BuiltInTool.BROWSER_RUN_SUBAGENT]: {
+		object: 'a subagent',
+		past: 'Ran',
+		present: 'Running',
+		summary: ToolCallSummaryKind.OTHER,
+		targetObject: 'subagent'
+	},
 	[BuiltInTool.BROWSER_SEARCH_CHATS]: {
 		object: 'chats',
 		past: 'Searched',

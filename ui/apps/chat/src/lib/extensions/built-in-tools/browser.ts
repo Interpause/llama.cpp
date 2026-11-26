@@ -10,6 +10,7 @@ import {
 	buildGetDatetimeToolDefinition,
 	buildReadMediaToolDefinition,
 	buildSearchChatsToolDefinition,
+	buildSubagentToolDefinition,
 	SETTINGS_KEYS,
 	TOOL_SERVER_LABELS
 } from '#lib/constants/index.ts';
@@ -52,7 +53,8 @@ function definitions(): OpenAIToolDefinition[] {
 	const tools: OpenAIToolDefinition[] = [
 		buildGetDatetimeToolDefinition(),
 		buildSandboxToolDefinition(!!settingsStore.config.symbolicMathEnabled),
-		buildSearchChatsToolDefinition()
+		buildSearchChatsToolDefinition(),
+		buildSubagentToolDefinition()
 	];
 	const readMedia = readMediaTool();
 
@@ -80,6 +82,8 @@ export const browserToolProvider: ToolProvider = {
 				return executeBrowserInfoTool();
 			case BuiltInTool.BROWSER_SEARCH_CHATS:
 				return SearchChatsService.executeTool(args, conversationId);
+			case BuiltInTool.BROWSER_RUN_SUBAGENT:
+				throw new Error('run_subagent is executed by AgenticStore');
 			case BuiltInTool.BROWSER_READ_MEDIA:
 				return ReadMediaService.executeTool(
 					args,
