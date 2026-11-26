@@ -12,6 +12,7 @@
 	interface Props {
 		toolName: string;
 		serverLabel: string;
+		subagentLabel?: string;
 		/**
 		 * The shell command the call would run, shown in full: the trace row may
 		 * show the model's own description of it, which is not what gets executed.
@@ -20,7 +21,7 @@
 		onDecision: (decision: ToolPermissionDecision) => void;
 	}
 
-	let { command, onDecision, serverLabel, toolName }: Props = $props();
+	let { command, onDecision, serverLabel, subagentLabel, toolName }: Props = $props();
 </script>
 
 {#snippet allowOnce()}
@@ -31,8 +32,15 @@
 
 <ChatMessageActionCard icon={ShieldQuestion}>
 	{#snippet message()}
-		Allow use of <span class="font-semibold">{toolName}</span>{#if serverLabel}
-			&nbsp;from <span class="font-semibold">{serverLabel}</span>{/if}?
+		{#if subagentLabel}
+			Allow <span class="font-semibold">{subagentLabel}</span> to use
+
+			<span class="font-semibold">{toolName}</span>{#if serverLabel}
+				&nbsp;from <span class="font-semibold">{serverLabel}</span>{/if}?
+		{:else}
+			Allow use of <span class="font-semibold">{toolName}</span>{#if serverLabel}
+				&nbsp;from <span class="font-semibold">{serverLabel}</span>{/if}?
+		{/if}
 	{/snippet}
 
 	{#snippet detail()}

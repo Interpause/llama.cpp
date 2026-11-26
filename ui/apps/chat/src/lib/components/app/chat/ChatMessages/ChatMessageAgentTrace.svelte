@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ChatMessageToolCallBlock from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlock.svelte';
+	import ChatMessageToolCallBlockSubagent from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlockSubagent.svelte';
 	import ChatMessageToolCallGroup from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallGroup.svelte';
 	import { parseExecShellCommandMeta } from './ChatMessage/ChatMessageToolCall/parsers/exec-shell-command';
 	import { setToolCallElapsedContext } from './ChatMessage/ChatMessageToolCall/tool-call-elapsed';
@@ -15,6 +16,7 @@
 	import { REPLY_STATUS_FALLBACK, TOOL_CALL_GROUP_MIN_CALLS } from '#lib/constants/index.ts';
 	import {
 		AgenticSectionType,
+		BuiltInTool,
 		ChatMessageStatsView,
 		ToolPermissionDecision
 	} from '#lib/enums/index.ts';
@@ -88,24 +90,17 @@
 	}
 
 	const pendingContinue = $derived(
-		isStreaming ? agenticStore.getPendingContinueRequest(message.convId) : false
+		isStreaming ? agenticStore.getPendingContinueRequest(message.convId) : null
 	);
 
-	let continueDismissed = $state(false);
+	let dismissedContinue: typeof pendingContinue = $state(null);
 
-	// the continue request is a plain boolean, so there is no identity to
-	// compare against; clear the dismissal whenever no request is pending so
-	// the next one starts from a clean state
-	$effect(() => {
-		if (!pendingContinue) {
-			continueDismissed = false;
-		}
-	});
-
-	const showContinue = $derived(Boolean(pendingContinue) && !continueDismissed);
+	const visibleContinue = $derived(
+		pendingContinue && dismissedContinue !== pendingContinue ? pendingContinue : null
+	);
 
 	function handleContinue(shouldContinue: boolean) {
-		continueDismissed = true;
+		dismissedContinue = pendingContinue;
 		agenticStore.resolveContinue(message.convId, shouldContinue);
 	}
 
@@ -117,14 +112,17 @@
 	const pendingCommand = $derived.by(() => {
 		if (!visiblePermission) return undefined;
 
+		if (visiblePermission.command) return visiblePermission.command;
+
 		const pending = sections.find((section) => section.toolCallId === visiblePermission.toolCallId);
 
 		return pending ? parseExecShellCommandMeta(pending)?.command : undefined;
 	});
 
-	const currentlyExecutingToolCallId = $derived(
-		isStreaming ? agenticStore.getExecutingToolCallId(message.convId) : null
+	const currentlyExecutingToolCallIds = $derived(
+		isStreaming ? agenticStore.getExecutingToolCallIds(message.convId) : []
 	);
+	const currentlyExecutingToolCallId = $derived(currentlyExecutingToolCallIds.at(-1) ?? null);
 
 	// Cwd the agentic loop passes to tool calls in this conversation; the exec
 	// block shows it until the result message persists the real one.
@@ -238,9 +236,9 @@
 	// happening. It sits where the next row will land, so that row replaces
 	// it and the stats below stay put.
 	const showStatus = $derived(
-		currentlyExecutingToolCallId === null &&
+		currentlyExecutingToolCallIds.length === 0 &&
 			!visiblePermission &&
-			!showContinue &&
+			!visibleContinue &&
 			showsReplyStatus(statusText, sections.at(-1), isStreaming)
 	);
 
@@ -249,7 +247,9 @@
 	const statusInGroup = $derived(showStatus && Array.isArray(lastItem));
 
 	function isExecutingCall(section: AgenticSection): boolean {
-		return section.toolCallId !== undefined && section.toolCallId === currentlyExecutingToolCallId;
+		return (
+			section.toolCallId !== undefined && currentlyExecutingToolCallIds.includes(section.toolCallId)
+		);
 	}
 
 	function isExpanded(index: number, section: AgenticSection, inOpenGroup = false): boolean {
@@ -261,7 +261,9 @@
 		if (inOpenGroup && isExecutingCall(section)) return true;
 
 		return isSectionExpandedByDefault(section, {
-			executingToolCallId: currentlyExecutingToolCallId,
+			executingToolCallId: isExecutingCall(section)
+				? section.toolCallId
+				: currentlyExecutingToolCallId,
 			showWorkInProgress
 		});
 	}
@@ -313,15 +315,28 @@
 			{section}
 		/>
 	{:else if section.type === AgenticSectionType.TOOL_CALL || section.type === AgenticSectionType.TOOL_CALL_PENDING || section.type === AgenticSectionType.TOOL_CALL_STREAMING}
-		<ChatMessageToolCallBlock
-			attachments={section.toolResultExtras}
-			{conversationCwd}
-			isExecuting={isExecutingCall(section)}
-			{isStreaming}
-			onToggle={() => toggleExpanded(index, section, inOpenGroup)}
-			open={isExpanded(index, section, inOpenGroup)}
-			{section}
-		/>
+		{#if section.toolName === BuiltInTool.BROWSER_RUN_SUBAGENT}
+			<ChatMessageToolCallBlockSubagent
+				attachments={section.toolResultExtras}
+				{conversationCwd}
+				conversationId={message.convId}
+				isExecuting={isExecutingCall(section)}
+				{isStreaming}
+				onToggle={() => toggleExpanded(index, section, inOpenGroup)}
+				open={isExpanded(index, section, inOpenGroup)}
+				{section}
+			/>
+		{:else}
+			<ChatMessageToolCallBlock
+				attachments={section.toolResultExtras}
+				{conversationCwd}
+				isExecuting={isExecutingCall(section)}
+				{isStreaming}
+				onToggle={() => toggleExpanded(index, section, inOpenGroup)}
+				open={isExpanded(index, section, inOpenGroup)}
+				{section}
+			/>
+		{/if}
 	{/if}
 {/snippet}
 
@@ -388,12 +403,16 @@
 			command={pendingCommand}
 			onDecision={handlePermission}
 			serverLabel={visiblePermission.serverLabel}
+			subagentLabel={visiblePermission.subagentLabel}
 			toolName={visiblePermission.toolName}
 		/>
 	{/if}
 
-	{#if showContinue}
-		<ChatMessageActionCardContinueRequest onDecision={handleContinue} />
+	{#if visibleContinue}
+		<ChatMessageActionCardContinueRequest
+			label={visibleContinue.label}
+			onDecision={handleContinue}
+		/>
 	{/if}
 
 	{#if showStatus && !statusInGroup}

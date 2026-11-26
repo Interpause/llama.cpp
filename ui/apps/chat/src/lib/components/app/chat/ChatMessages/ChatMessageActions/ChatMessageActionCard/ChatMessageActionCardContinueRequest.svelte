@@ -4,15 +4,20 @@
 	import { RotateCw } from '@lucide/svelte';
 
 	interface Props {
+		label?: string;
 		onDecision: (shouldContinue: boolean) => void;
 	}
 
-	let { onDecision }: Props = $props();
+	let { label, onDecision }: Props = $props();
 </script>
 
 <ChatMessageActionCard icon={RotateCw}>
 	{#snippet message()}
-		Agentic turn limit reached. Continue?
+		{#if label}
+			<span class="font-semibold">{label}</span> reached the turn limit. Continue?
+		{:else}
+			Agentic turn limit reached. Continue?
+		{/if}
 	{/snippet}
 
 	{#snippet actions()}
