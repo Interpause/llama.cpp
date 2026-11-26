@@ -284,7 +284,6 @@ export function estimateMessageTokens(message: TokenEstimatableMessage): number 
 	for (const extra of message.extra ?? []) {
 		if (
 			extra.type === AttachmentType.TEXT ||
-			extra.type === AttachmentType.CONTEXT ||
 			extra.type === AttachmentType.LEGACY_CONTEXT
 		) {
 			tokens += estimateTextTokens(extra.content ?? '');

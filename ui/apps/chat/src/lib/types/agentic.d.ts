@@ -1,3 +1,4 @@
+import type { BeforeNextTurnContext, Message } from '@ggml-org/llama-harness';
 import type {
 	ApiChatCompletionRequest,
 	ApiChatCompletionToolCall,
@@ -158,6 +159,12 @@ export interface AgenticFlowCallbacks {
 	onTimings?: (timings?: ChatMessageTimings, promptProgress?: ChatMessagePromptProgress) => void;
 	/** An agentic turn (LLM + tool execution) completed - intermediate timing update */
 	onTurnComplete?: (intermediateTimings: ChatMessageTimings) => void;
+	/** Called between agentic turns before the next LLM request */
+	onBeforeNextTurn?: (context: BeforeNextTurnContext) => Promise<Message[] | void>;
+	/** Called once per turn when the LLM request fails (e.g. context exceeded) */
+	onContextExceeded?: (
+		context: BeforeNextTurnContext & { error: Error }
+	) => Promise<Message[] | void>;
 }
 
 /**

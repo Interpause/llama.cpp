@@ -338,6 +338,10 @@ class AgenticStore {
 		this.gates.resolvePermission(conversationId, decision);
 	}
 
+	setFlowRootMessageId(conversationId: string, messageId: string): void {
+		this.updateSession(conversationId, { flowRootMessageId: messageId });
+	}
+
 	async runAgenticFlow(params: AgenticFlowParams): Promise<AgenticFlowResult> {
 		const {
 			callbacks,
@@ -538,8 +542,10 @@ class AgenticStore {
 			createAssistantMessage,
 			createToolResultMessage,
 			onAssistantTurnComplete,
+			onBeforeNextTurn,
 			onChunk,
 			onCompletionId,
+			onContextExceeded,
 			onFlowComplete,
 			onModel,
 			onReasoningChunk,
@@ -560,8 +566,10 @@ class AgenticStore {
 		// result messages of streaming tools, created while the tool runs, by tool call id
 		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
 		const events = harness.run(toAgenticMessages(messages) as Message[], harnessTools, signal, {
+			beforeNextTurn: onBeforeNextTurn,
 			interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
 			maxTurns: agenticConfig.maxTurns,
+			onContextExceeded,
 			onTurnLimit: async () => {
 				// Turn limit reached - ask user whether to continue
 				const shouldContinue = await this.gates.requestContinue(conversationId, signal);

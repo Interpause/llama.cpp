@@ -9,6 +9,7 @@
  * Uses ChatService for the API layer and conversationsStore for persistence.
  */
 
+import type { BeforeNextTurnContext, Message } from '@ggml-org/llama-harness';
 import {
 	COMPACTION,
 	CWD_CLEARED_TEXT,
@@ -50,15 +51,22 @@ import type {
 	ErrorDialogState
 } from '#lib/types/index.ts';
 import {
+	autoCompactionCut,
 	canCompactMessages,
 	compactionCut,
+	estimateMessageTokens,
 	filterByLeafNodeId,
 	findMessageById,
 	formatCwdMessage,
 	getConversationModel,
 	isAbortError,
+	lastContextBearingMessage,
 	normalizeModelName,
-	sliceAtLastCompaction
+	parseAutoCompactionThreshold,
+	resolveMinRemainingTokens,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	type AutoCompactionThreshold
 } from '#lib/utils/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -83,6 +91,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	streamConnectionState = $state<StreamConnectionState>(StreamConnectionState.STREAMING);
 	private abortControllers = new SvelteMap<string, AbortController>();
 	private addFilesHandler: ((files: File[]) => void) | null = $state(null);
+	private autoCompactWatermarks = new Map<string, number>();
 	// message flows: edit, regenerate, continue, delete
 	private flows = new ChatMessageFlows(this);
 	private isEditModeActive = $state(false);
@@ -95,6 +104,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 	// server-side stream sessions: discovery, attach/replay, resume retry, remote sync
 	private streams = new ChatStreamManager(this);
+
+	constructor() {
+		conversationsStore.onConversationsDeleted((convIds) => {
+			for (const convId of convIds) {
+				this.autoCompactWatermarks.delete(convId);
+			}
+		});
+	}
 
 	/** Conv activity (local pipe / remote session), composed here. */
 	get activity() {
@@ -862,6 +879,40 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				}
 			}
 
+			const lastMsg = conversationsStore.activeMessages.at(-1);
+
+			if (!isNewConversation && lastMsg) {
+				const lastTimingMsg = lastContextBearingMessage(conversationsStore.activeMessages);
+
+				if (lastTimingMsg?.timings) {
+					const effectiveModel = serverStore.isRouterMode
+						? modelsStore.selectedModelName || getConversationModel(conversationsStore.activeMessages)
+						: undefined;
+					const abortController = this.getOrCreateAbortController(currentConv.id);
+					const compactedNode = await this.autoCompactMessages({
+						addedTokens: estimateMessageTokens({
+							content,
+							extra: allExtras,
+							role: MessageRole.USER
+						}),
+						branch: [...conversationsStore.activeMessages],
+						convId: currentConv.id,
+						effectiveModel,
+						knownUsedTokens: this.timingsUsedTokens(lastTimingMsg.timings),
+						parentId: lastMsg.id,
+						signal: abortController.signal
+					});
+
+					if (abortController.signal.aborted) {
+						this.setChatLoading(currentConv.id, false);
+
+						return;
+					}
+
+					if (compactedNode) parentIdForUserMessage = compactedNode.id;
+				}
+			}
+
 			const userMessage = await this.addMessage(
 				MessageRole.USER,
 				content,
@@ -1022,6 +1073,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		// conversationsStore.activeMessages, which may belong to a different conversation
 		// after the user navigates while the loop is still running.
 		let lastCreatedInFlow = currentMessageId;
+		let splitAfterCompaction = false;
 
 		// freeze the POST identity from t0 so a stop cancels with the exact session key,
 		// never a stale or empty model resolved later
@@ -1100,6 +1152,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 				currentMessageId = msg.id;
 				lastCreatedInFlow = msg.id;
+
+				if (splitAfterCompaction) {
+					splitAfterCompaction = false;
+					agenticStore.setFlowRootMessageId(convId, msg.id);
+				}
 
 				return msg;
 			},
@@ -1294,8 +1351,61 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		// a plain chat sends the classic request below
 		if (agenticMode.enabled) {
+			const compactInFlow = async (
+				context: BeforeNextTurnContext & { error?: Error },
+				force: boolean
+			): Promise<Message[] | undefined> => {
+				const allConvMessages = await conversationsStore.getConversationMessages(convId);
+				const branch = [...filterByLeafNodeId(allConvMessages, lastCreatedInFlow, false)];
+				const contextInfo = (
+					context.error as (Error & { contextInfo?: { n_prompt_tokens: number } }) | undefined
+				)?.contextInfo;
+				const knownUsedTokens =
+					force && contextInfo?.n_prompt_tokens
+						? contextInfo.n_prompt_tokens
+						: this.timingsUsedTokens(context.lastTimings);
+				const addedTokens = context.addedMessages.reduce(
+					(sum, m) => sum + estimateMessageTokens(m),
+					0
+				);
+				const node = await this.autoCompactMessages({
+					addedTokens,
+					branch,
+					convId,
+					effectiveModel,
+					force,
+					knownUsedTokens,
+					parentId: lastCreatedInFlow,
+					signal: context.signal
+				});
+
+				if (!node) return undefined;
+
+				lastCreatedInFlow = node.id;
+				splitAfterCompaction = true;
+
+				const sliced = sliceAtLastCompaction([...branch, node]);
+				const normalized = await ChatService.normalizeMessagesForApi(
+					sliced,
+					effectiveModel ?? undefined
+				);
+				const req = await agenticStore.requestFor(normalized, toolPolicy);
+
+				return req.messages as Message[];
+			};
+
 			const agenticResult = await agenticStore.runAgenticFlow({
-				callbacks: streamCallbacks,
+				callbacks: {
+					...streamCallbacks,
+					onBeforeNextTurn: (ctx) => compactInFlow(ctx, false),
+					onContextExceeded: (ctx) => {
+						const hasCtxErr = Boolean(
+							(ctx.error as Error & { contextInfo?: unknown }).contextInfo
+						);
+
+						return hasCtxErr ? compactInFlow(ctx, true) : Promise.resolve(undefined);
+					}
+				},
 				conversationId: convId,
 				flowRootMessageId: assistantMessage.id,
 				messages: allMessages,
@@ -1446,6 +1556,138 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	/** The steps a compaction keeps as written, as the settings set them. */
 	private compactionPreserve(): number {
 		return Number(settingsStore.config.compactionPreservedSteps);
+	}
+
+	private autoCompactionThreshold(): AutoCompactionThreshold | null {
+		return parseAutoCompactionThreshold(settingsStore.config.autoCompactionThreshold);
+	}
+
+	private resolveContextTotal(model?: string | null): number | null {
+		const modelId = model || modelsStore.activeModelId;
+
+		if (modelId) {
+			const size = modelsStore.props.getModelContextSize(modelId);
+
+			if (size !== null) return size;
+		}
+
+		return serverStore.contextSize ?? null;
+	}
+
+	private timingsUsedTokens(timings?: {
+		cache_n?: number;
+		predicted_n?: number;
+		prompt_n?: number;
+	}): number {
+		return (timings?.prompt_n ?? 0) + (timings?.cache_n ?? 0) + (timings?.predicted_n ?? 0);
+	}
+
+	/**
+	 * Checks whether `branch` should auto-compact and runs an in-flight summary
+	 * into a new compaction node parented at `parentId`. Returns the node or null.
+	 */
+	private async autoCompactMessages(params: {
+		addedTokens?: number;
+		branch: DatabaseMessage[];
+		convId: string;
+		effectiveModel?: string | null;
+		force?: boolean;
+		knownUsedTokens: number;
+		parentId: string;
+		signal?: AbortSignal;
+	}): Promise<DatabaseMessage | null> {
+		const { addedTokens = 0, branch, convId, effectiveModel, force = false, knownUsedTokens, parentId, signal } =
+			params;
+		const threshold = this.autoCompactionThreshold();
+
+		if (!threshold && !force) return null;
+
+		const contextTotal = this.resolveContextTotal(effectiveModel);
+
+		if (!contextTotal) return null;
+
+		const projectedUsed = knownUsedTokens + addedTokens;
+
+		if (
+			!force &&
+			!shouldAutoCompact({
+				contextTotal,
+				lastCompactUsed: this.autoCompactWatermarks.get(convId) ?? null,
+				threshold,
+				usedTokens: projectedUsed
+			})
+		) {
+			return null;
+		}
+
+		const minRemaining =
+			resolveMinRemainingTokens(threshold, contextTotal) ??
+			Math.round(contextTotal * COMPACTION.AUTO_HYSTERESIS_RATIO);
+		const source = sliceAtLastCompaction(branch);
+		const split = autoCompactionCut(
+			source,
+			this.compactionPreserve(),
+			contextTotal,
+			minRemaining,
+			knownUsedTokens
+		);
+
+		if (!split) return null;
+
+		const node = await DatabaseService.createMessageBranch(
+			{
+				children: [],
+				content: '',
+				convId,
+				kept: split.kept,
+				model: effectiveModel ?? null,
+				role: MessageRole.USER,
+				timestamp: Date.now(),
+				toolCalls: '',
+				type: MessageType.COMPACTION
+			},
+			parentId
+		);
+
+		if (conversationsStore.activeConversation?.id === convId) {
+			conversationsStore.addMessageToActive(node);
+			await conversationsStore.updateCurrentNode(node.id);
+		} else {
+			await DatabaseService.updateCurrentNode(convId, node.id);
+		}
+
+		const ok = await this.summarizeIntoNode(
+			convId,
+			node,
+			source,
+			async () => {
+				const idx = conversationsStore.findMessageIndex(node.id);
+
+				if (idx >= 0) conversationsStore.removeMessageAtIndex(idx);
+
+				await DatabaseService.deleteMessage(node.id);
+
+				if (node.parent) {
+					if (conversationsStore.activeConversation?.id === convId) {
+						await conversationsStore.updateCurrentNode(node.parent);
+					} else {
+						await DatabaseService.updateCurrentNode(convId, node.parent);
+					}
+				}
+			},
+			{ inFlight: true, signal, split }
+		);
+
+		if (!ok) return null;
+
+		const postUsed = sliceAtLastCompaction([...branch, node]).reduce(
+			(sum, m) => sum + estimateMessageTokens(m),
+			0
+		);
+
+		this.autoCompactWatermarks.set(convId, postUsed);
+
+		return node;
 	}
 
 	private async generateTitleWithLLM(
@@ -1632,9 +1874,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		convId: string,
 		node: DatabaseMessage,
 		source: DatabaseMessage[],
-		rollback: () => Promise<void>
-	): Promise<void> {
-		const abortController = this.getOrCreateAbortController(convId);
+		rollback: () => Promise<void>,
+		options?: { inFlight?: boolean; signal?: AbortSignal; split?: { cut: number; kept: number } }
+	): Promise<boolean> {
+		const inFlight = options?.inFlight ?? false;
+		const abortSignal = options?.signal ?? this.getOrCreateAbortController(convId).signal;
 		const compactionStreamId = COMPACTION.STREAM_ID_PREFIX + convId;
 		// Model resolution mirrors the request funnel: the selected model
 		// first, then the model the branch was generated with, so router
@@ -1667,13 +1911,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		// The steps the compaction keeps are part of the source the caller
 		// handed over; the summarization itself reads only what lies before
 		// them, so the summary describes the steps the model will still see.
-		const preserve = this.compactionPreserve();
-		const cut = compactionCut(source, preserve);
+		const preserve = options?.split?.kept ?? this.compactionPreserve();
+		const cut = options?.split?.cut ?? compactionCut(source, preserve);
 
 		if (cut === null) {
 			await rollback();
 
-			return;
+			return false;
 		}
 
 		try {
@@ -1730,7 +1974,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// switches, while the reload probe for the bare conversation
 				// id never reattaches it as a chat turn.
 				compactionStreamId,
-				abortController.signal
+				abortSignal
 			);
 
 			if (truncated) throw new Error('The output limit cut the compaction summary');
@@ -1738,7 +1982,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			if (!summary.trim()) {
 				await rollback();
 
-				return;
+				return false;
 			}
 
 			const stored: Partial<DatabaseMessage> = { content: summary, kept: preserve };
@@ -1752,28 +1996,37 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			// itself: it rebuilds the server KV cache on the summary and
 			// stamps the true context size on the node for the gauge,
 			// independently of the per-turn pre-fill setting.
-			void this.triggerCompactionPreEncode(convId, node.id, effectiveModel, summaryTimings);
+			if (!inFlight) {
+				void this.triggerCompactionPreEncode(convId, node.id, effectiveModel, summaryTimings);
+			}
+
+			return true;
 		} catch (error) {
 			await rollback();
 
 			if (isAbortError(error)) {
 				// The server keeps generating a detached summary otherwise.
 				void ChatService.cancelServerStream(compactionStreamId, effectiveModel);
-			} else {
+			} else if (!inFlight) {
 				console.error('Failed to compact conversation:', error);
 				this.showErrorDialog({
 					message: error instanceof Error ? error.message : 'Unknown error',
 					type: ErrorDialogType.SERVER
 				});
 			}
+
+			return false;
 		} finally {
-			this.abortControllers.delete(convId);
-			// Nothing infers for this conversation anymore: the summarization
-			// progress reported above must not outlive the request, or a
-			// skipped pre-encode would leave the gauge on a live state that
-			// describes the pre-compaction prompt.
-			this.processing.setState(convId, null);
-			this.setChatLoading(convId, false);
+			if (!inFlight) {
+				this.abortControllers.delete(convId);
+				// Nothing infers for this conversation anymore: the summarization
+				// progress reported above must not outlive the request, or a
+				// skipped pre-encode would leave the gauge on a live state that
+				// describes the pre-compaction prompt.
+				this.processing.setState(convId, null);
+				this.setChatLoading(convId, false);
+			}
+
 			// Released last: ending it after the loading flag keeps the chat
 			// turns from flashing their own indicator for a tick.
 			this.activity.endCompacting(convId);
