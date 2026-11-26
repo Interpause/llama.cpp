@@ -330,4 +330,51 @@ describe("createHarness", () => {
     expect(types(events)).toEqual(["turn_start", "timings", "message", "turn_end", "done"]);
     expect(last(events)).toEqual({ reason: "complete", timings: { predicted_n: 3 }, type: "done" });
   });
+
+  it("rewrites history via beforeNextTurn before the next LLM request", async () => {
+    const seen: Array<{ addedCount: number; promptN?: number }> = [];
+    const { client, requests } = scriptedClient([
+      [{ timings: { prompt_n: 500 }, type: "timings" }, callEvent("read")],
+      [{ delta: "done", type: "text" }],
+    ]);
+    const summary: Message = { content: "compacted", role: "user" };
+    const events = await collect(client, [tool("read")], {
+      beforeNextTurn: async ({ addedMessages, lastTimings }) => {
+        seen.push({ addedCount: addedMessages.length, promptN: lastTimings?.prompt_n });
+
+        return [summary];
+      },
+    });
+
+    expect(seen).toEqual([{ addedCount: 2, promptN: 500 }]);
+    expect(requests[1].messages).toEqual([summary]);
+    expect(last(events)).toMatchObject({ reason: "complete" });
+  });
+
+  it("retries once via onContextExceeded and surfaces errors if retry also fails", async () => {
+    const { client, requests } = scriptedClient([
+      new Error("exceed_context_size"),
+      [{ delta: "recovered", type: "text" }],
+    ]);
+    const compacted: Message = { content: "short", role: "user" };
+    const events = await collect(client, [], {
+      onContextExceeded: async () => [compacted],
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages).toEqual([compacted]);
+    expect(events.filter((e) => e.type === "turn_start")).toHaveLength(1);
+    expect(last(events)).toMatchObject({ reason: "complete" });
+
+    const { client: failingClient, requests: failingRequests } = scriptedClient([
+      new Error("exceed_context_size"),
+      new Error("still too large"),
+    ]);
+    const failEvents = await collect(failingClient, [], {
+      onContextExceeded: async () => [compacted],
+    });
+
+    expect(failingRequests).toHaveLength(2);
+    expect(last(failEvents)).toMatchObject({ error: { message: "still too large" }, type: "error" });
+  });
 });

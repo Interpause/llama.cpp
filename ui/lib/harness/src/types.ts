@@ -188,6 +188,13 @@ export type HarnessEvent =
   | { type: "done"; reason: DoneReason; timings?: Timings }
   | { type: "error"; error: Error; timings?: Timings };
 
+export interface BeforeNextTurnContext {
+  history: readonly Message[];
+  addedMessages: readonly Message[];
+  lastTimings?: LlmTimings;
+  signal?: AbortSignal;
+}
+
 export interface RunOptions {
   /** Turns before `onTurnLimit` is asked. Default: no limit. */
   maxTurns?: number;
@@ -198,6 +205,12 @@ export interface RunOptions {
    * not run yet get a result that says so. Use `signal` to stop at once.
    */
   interrupted?: () => boolean;
+  /** Called after tool results are added and before the next turn. Return a new message list to replace history. */
+  beforeNextTurn?: (context: BeforeNextTurnContext) => Promise<Message[] | void>;
+  /** Called once per turn when the LLM stream fails (e.g. context exceeded). Return a new message list to retry once. */
+  onContextExceeded?: (
+    context: BeforeNextTurnContext & { error: Error },
+  ) => Promise<Message[] | void>;
 }
 
 /**

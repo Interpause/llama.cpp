@@ -66,7 +66,13 @@ async function* run(
   signal?: AbortSignal,
   options: RunOptions = {},
 ): AsyncGenerator<HarnessEvent> {
-  const { interrupted = () => false, maxTurns = Infinity, onTurnLimit } = options;
+  const {
+    beforeNextTurn,
+    interrupted = () => false,
+    maxTurns = Infinity,
+    onContextExceeded,
+    onTurnLimit,
+  } = options;
   const history = [...messages];
   const definitions = tools.map((tool) => tool.definition);
   const toolsByName = new Map(tools.map((tool) => [tool.definition.function.name, tool]));
@@ -127,6 +133,7 @@ async function* run(
     let reasoning = "";
     let partialCalls: PartialToolCall[] = [];
     let turnTimings: LlmTimings | undefined;
+    let retriedThisTurn = false;
 
     const stats: TurnStats = { llm: emptyTotals(), toolCalls: [], toolsMs: 0, turn: turn + 1 };
     // the turn's message when the run ends after it: what streamed so far, with the run's timings
@@ -139,54 +146,81 @@ async function* run(
       type: "message",
     });
 
-    try {
-      const stream = client.stream({
-        messages: history,
-        signal,
-        tools: definitions.length > 0 ? definitions : undefined,
-      });
+    while (true) {
+      content = "";
+      reasoning = "";
+      partialCalls = [];
+      turnTimings = undefined;
 
-      for await (const event of stream) {
-        if (event.type === "text") {
-          content += event.delta;
-          yield event;
-        } else if (event.type === "reasoning") {
-          reasoning += event.delta;
-          yield event;
-        } else if (event.type === "tool_calls") {
-          partialCalls = event.toolCalls;
-          yield { toolCalls: partialCalls, type: "tool_call_delta" };
-        } else if (event.type === "timings") {
-          if (event.timings) {
-            lastTimings = event.timings;
-            turnTimings = event.timings;
+      try {
+        const stream = client.stream({
+          messages: history,
+          signal,
+          tools: definitions.length > 0 ? definitions : undefined,
+        });
+
+        for await (const event of stream) {
+          if (event.type === "text") {
+            content += event.delta;
+            yield event;
+          } else if (event.type === "reasoning") {
+            reasoning += event.delta;
+            yield event;
+          } else if (event.type === "tool_calls") {
+            partialCalls = event.toolCalls;
+            yield { toolCalls: partialCalls, type: "tool_call_delta" };
+          } else if (event.type === "timings") {
+            if (event.timings) {
+              lastTimings = event.timings;
+              turnTimings = event.timings;
+            }
+
+            yield { ...event, llm: event.timings && addTimings(totals.llm, event.timings) };
+          } else {
+            yield event;
           }
-
-          yield { ...event, llm: event.timings && addTimings(totals.llm, event.timings) };
-        } else {
-          yield event;
         }
-      }
 
-      if (turnTimings) {
-        totals.llm = addTimings(totals.llm, turnTimings);
-        stats.llm = addTimings(stats.llm, turnTimings);
-      }
-    } catch (error) {
-      // keep the partial output in both cases
-      yield lastMessage();
+        if (turnTimings) {
+          totals.llm = addTimings(totals.llm, turnTimings);
+          stats.llm = addTimings(stats.llm, turnTimings);
+        }
 
-      if (signal?.aborted) {
-        yield done("aborted");
-      } else {
-        yield {
-          error: error instanceof Error ? error : new Error("LLM stream error"),
-          timings: runTimings(),
-          type: "error",
-        };
-      }
+        break;
+      } catch (error) {
+        const err = error instanceof Error ? error : new Error("LLM stream error");
 
-      return;
+        if (!signal?.aborted && !retriedThisTurn && onContextExceeded) {
+          const replacement = await onContextExceeded({
+            addedMessages: [],
+            error: err,
+            history,
+            lastTimings,
+            signal,
+          });
+
+          if (replacement && !signal?.aborted) {
+            history.splice(0, history.length, ...replacement);
+            retriedThisTurn = true;
+            continue;
+          }
+        }
+
+        // keep the partial output in both cases
+        yield lastMessage();
+
+        if (signal?.aborted) {
+          yield done("aborted");
+        } else {
+          yield {
+            error: err,
+            timings: runTimings(),
+            type: "error",
+          };
+        }
+
+        return;
+      }
     }
 
     // a client can swallow the abort and end the stream normally: do not take a cut tool call for a complete one
@@ -228,6 +262,8 @@ async function* run(
       toolCalls,
       type: "message",
     };
+
+    const turnHistoryStart = history.length;
 
     history.push({
       content: content || undefined,
@@ -373,6 +409,25 @@ async function* run(
       yield done("interrupted");
 
       return;
+    }
+
+    if (beforeNextTurn && !signal?.aborted) {
+      const replacement = await beforeNextTurn({
+        addedMessages: history.slice(turnHistoryStart),
+        history,
+        lastTimings,
+        signal,
+      });
+
+      if (signal?.aborted) {
+        yield done("aborted");
+
+        return;
+      }
+
+      if (replacement) {
+        history.splice(0, history.length, ...replacement);
+      }
     }
 
     turn++;
