@@ -14,6 +14,7 @@ import {
 	ContextOverflowError,
 	type ContextOverflowInfo,
 	createHarness,
+	extractToolArgString,
 	type InferenceClient,
 	type InferenceEvent,
 	type Message,
@@ -22,7 +23,13 @@ import {
 	type ToolContext,
 	type ToolResult
 } from '@ggml-org/llama-harness';
-import { COMPACTION, DEFAULT_AGENTIC_CONFIG, IMAGE, NEWLINE } from '#lib/constants/index.ts';
+import {
+	COMPACTION,
+	DEFAULT_AGENTIC_CONFIG,
+	IMAGE,
+	NEWLINE,
+	SUBAGENT_SHELL_COMMAND_KEYS
+} from '#lib/constants/index.ts';
 import {
 	AUDIO_MIME_TO_EXTENSION,
 	DATA_URI_BASE64_REGEX,
@@ -31,7 +38,7 @@ import {
 	IMAGE_MIME_TO_EXTENSION,
 	MCP_ATTACHMENT_NAME_PREFIX
 } from '#lib/constants/index.ts';
-import { ToolPermissionDecision } from '#lib/enums/index.ts';
+import { BuiltInTool, ToolPermissionDecision } from '#lib/enums/index.ts';
 import {
 	AttachmentType,
 	HarnessEventType,
@@ -40,6 +47,8 @@ import {
 	MimeTypePrefix,
 	ToolCallType
 } from '#lib/enums/index.ts';
+import { parseToolArguments } from '#lib/extensions/built-in-tools/arguments.ts';
+import { conversationCwd } from '#lib/extensions/built-in-tools/cwd.ts';
 import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/index.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -53,8 +62,10 @@ import type {
 	AgenticFlowOptions,
 	AgenticMessage,
 	AgenticToolPolicy,
+	PendingContinueRequest,
 	PendingPermissionRequest,
-	SteeringMessage
+	SteeringMessage,
+	SubagentLiveTrace
 } from '#lib/types/agentic.js';
 import type { ApiChatMessageData } from '#lib/types/api.js';
 import type { ChatMessagePromptProgress, ChatMessageTimings } from '#lib/types/chat.js';
@@ -63,13 +74,22 @@ import type {
 	AgenticConfig,
 	AgenticFlowParams,
 	AgenticFlowResult,
+	AgenticSection,
 	AgenticSession,
 	OpenAIToolDefinition,
 	SettingsConfigType,
 	ToolExecutionResult
 } from '#lib/types/index.ts';
 import { createAsyncQueue } from '#lib/utils/async-queue.ts';
-import { isAbortError, throwIfAborted, timingsTokens } from '#lib/utils/index.ts';
+import {
+	buildSubagentMessages,
+	createSubagentTraceCollector,
+	formatSubagentLabel,
+	isAbortError,
+	parseSubagentArgs,
+	throwIfAborted,
+	timingsTokens
+} from '#lib/utils/index.ts';
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -94,6 +114,7 @@ function createDefaultSession(): AgenticSession {
 	return {
 		currentTurn: 0,
 		executingToolCallId: null,
+		executingToolCallIds: [],
 		flowRootMessageId: null,
 		isRunning: false,
 		lastError: null,
@@ -159,9 +180,24 @@ function withTotalTime<T extends ChatMessageTimings | undefined>(timings: T, sta
 	return { ...timings, agentic: { ...timings.agentic, totalMs: Date.now() - startedAt } };
 }
 
+/** What a tool call reports besides its text: media for the message, the trace of a subagent. */
+interface ToolResultDetails {
+	attachments: DatabaseMessageExtra[];
+	subagentTrace?: AgenticSection[];
+}
+
+/** What a run_subagent call needs of the flow it runs in. */
+interface ToolFlow {
+	agenticConfig: AgenticConfig;
+	options: AgenticFlowOptions;
+	tools: OpenAIToolDefinition[];
+}
+
 class AgenticStore {
 	// permission, continue and steering gates the loop waits on between turns
 	private gates = new AgenticGates();
+	// live steps of running subagents, by `${conversationId}:${toolCallId}`
+	private liveSubagentTraces = new SvelteMap<string, SubagentLiveTrace>();
 	private sessions = new SvelteMap<string, AgenticSession>();
 
 	clearError(conversationId: string): void {
@@ -170,6 +206,7 @@ class AgenticStore {
 
 	clearSession(conversationId: string): void {
 		this.sessions.delete(conversationId);
+		this.clearLiveSubagentTraces(conversationId);
 	}
 
 	/**
@@ -185,6 +222,7 @@ class AgenticStore {
 		conversationsStore.onConversationsDeleted((convIds) => {
 			for (const convId of convIds) {
 				this.sessions.delete(convId);
+				this.clearLiveSubagentTraces(convId);
 			}
 		});
 	}
@@ -213,6 +251,10 @@ class AgenticStore {
 		return this.sessions.get(conversationId)?.executingToolCallId ?? null;
 	}
 
+	getExecutingToolCallIds(conversationId: string): readonly string[] {
+		return this.sessions.get(conversationId)?.executingToolCallIds ?? [];
+	}
+
 	// read-only: safe to call from derivations, unlike getSession
 	getFlowRootMessageId(conversationId: string): string | null {
 		return this.sessions.get(conversationId)?.flowRootMessageId ?? null;
@@ -227,7 +269,14 @@ class AgenticStore {
 		return this.sessions.get(conversationId)?.liveLlm ?? null;
 	}
 
-	getPendingContinueRequest(conversationId: string): boolean {
+	// read-only: safe to call from derivations, unlike getSession
+	getLiveSubagentTrace(conversationId: string, toolCallId?: string): SubagentLiveTrace | null {
+		return toolCallId
+			? (this.liveSubagentTraces.get(`${conversationId}:${toolCallId}`) ?? null)
+			: null;
+	}
+
+	getPendingContinueRequest(conversationId: string): PendingContinueRequest | null {
 		return this.gates.getPendingContinueRequest(conversationId);
 	}
 
@@ -375,7 +424,10 @@ class AgenticStore {
 
 			return { error: normalizedError, handled: true };
 		} finally {
+			this.clearLiveSubagentTraces(conversationId);
 			this.updateSession(conversationId, {
+				executingToolCallId: null,
+				executingToolCallIds: [],
 				flowRootMessageId: null,
 				isRunning: false,
 				liveLlm: null,
@@ -401,6 +453,12 @@ class AgenticStore {
 		return `${MCP_ATTACHMENT_NAME_PREFIX}-${Date.now()}-${index}.${extension}`;
 	}
 
+	private clearLiveSubagentTraces(conversationId: string): void {
+		for (const key of [...this.liveSubagentTraces.keys()]) {
+			if (key.startsWith(`${conversationId}:`)) this.liveSubagentTraces.delete(key);
+		}
+	}
+
 	/**
 	 * Run a tool call with the provider that lists it: llama-server's, the
 	 * browser's or an extension's. Throws when the call fails.
@@ -410,10 +468,18 @@ class AgenticStore {
 		context: ToolContext;
 		conversationId: string;
 		effectiveModel: string;
+		flow: ToolFlow;
+		streamShellOutput?: boolean;
 		toolCall: ToolCall;
 	}): Promise<ToolExecutionResult> {
-		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
+		const { callbacks, context, conversationId, effectiveModel, flow, streamShellOutput, toolCall } =
+			params;
 		const toolName = toolCall.function.name;
+
+		if (toolName === BuiltInTool.BROWSER_RUN_SUBAGENT) {
+			return this.runSubagent({ context, conversationId, effectiveModel, flow, toolCall });
+		}
+
 		const source = toolsStore.getToolSource(toolName);
 		const provider = source ? toolsStore.providerFor(source) : undefined;
 
@@ -421,7 +487,8 @@ class AgenticStore {
 
 		// live output needs a result message that can change while the tool runs
 		const showsLiveOutput = !!(
-			callbacks.createToolResultMessage && callbacks.updateToolResultMessage
+			streamShellOutput ||
+			(callbacks.createToolResultMessage && callbacks.updateToolResultMessage)
 		);
 
 		return provider.execute(
@@ -468,10 +535,12 @@ class AgenticStore {
 		const startedAt = this.sessions.get(conversationId)?.startedAt ?? Date.now();
 		const effectiveModel = options.model || modelsStore.models[0]?.model || '';
 		const harness = createHarness(this.inferenceClient(options, conversationId));
+		const flow: ToolFlow = { agenticConfig, options, tools };
 		const harnessTools: Tool[] = tools.map((definition) => ({
 			definition,
 			execute: (toolCall, context) =>
-				this.executeTool({ callbacks, context, conversationId, effectiveModel, toolCall })
+				this.executeTool({ callbacks, context, conversationId, effectiveModel, flow, toolCall }),
+			parallel: definition.function.name === BuiltInTool.BROWSER_RUN_SUBAGENT
 		}));
 		// result messages of streaming tools, created while the tool runs, by tool call id
 		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
@@ -623,7 +692,8 @@ class AgenticStore {
 
 				case HarnessEventType.TOOL_RESULT: {
 					const { content } = event.result;
-					const attachments = (event.result.details as DatabaseMessageExtra[] | undefined) ?? [];
+					const details = event.result.details as ToolResultDetails | undefined;
+					const attachments = details?.attachments ?? [];
 					const extras = attachments.length > 0 ? attachments : undefined;
 					const streamed = streamedResults.get(event.toolCall.id);
 
@@ -634,8 +704,21 @@ class AgenticStore {
 						}
 					} else if (createToolResultMessage) {
 						// the extras go in with the message: appending them again would show each image twice
-						await createToolResultMessage(event.toolCall.id, content, extras);
+						if (details?.subagentTrace) {
+							await createToolResultMessage(
+								event.toolCall.id,
+								content,
+								extras,
+								undefined,
+								details.subagentTrace
+							);
+						} else {
+							await createToolResultMessage(event.toolCall.id, content, extras);
+						}
 					}
+
+					// kept until the result is stored, so the block never shows an empty trace in between
+					this.liveSubagentTraces.delete(`${conversationId}:${event.toolCall.id}`);
 
 					break;
 				}
@@ -671,9 +754,12 @@ class AgenticStore {
 		context: ToolContext;
 		conversationId: string;
 		effectiveModel: string;
+		flow: ToolFlow;
+		/** Set for a tool a subagent calls: its asks name the subagent, its run stays out of the session */
+		subagent?: { label: string; onExecuting: (toolCallId: string | null) => void };
 		toolCall: ToolCall;
 	}): Promise<ToolResult> {
-		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
+		const { callbacks, context, conversationId, effectiveModel, flow, subagent, toolCall } = params;
 		const toolName = toolCall.function.name;
 		const serverLabel = toolsStore.getToolServerLabel(toolName);
 		// Ask for permission before executing the tool
@@ -682,7 +768,14 @@ class AgenticStore {
 			toolName,
 			serverLabel,
 			toolCall.id,
-			context.signal
+			context.signal,
+			subagent && {
+				command:
+					toolName === BuiltInTool.SERVER_EXEC_SHELL_COMMAND
+						? extractToolArgString(toolCall.function.arguments, SUBAGENT_SHELL_COMMAND_KEYS)
+						: undefined,
+				subagentLabel: subagent.label
+			}
 		);
 
 		// Yield to allow Svelte to flush the UI update (hide permission dialog)
@@ -695,9 +788,10 @@ class AgenticStore {
 
 		let execution: ToolExecutionResult;
 
-		// Streaming tools (currently only exec_shell_command): mark
-		// the session so the matching renderer can switch to live mode.
-		this.updateSession(conversationId, { executingToolCallId: toolCall.id });
+		// Mark the call so the matching renderer can switch to live mode
+		// (streaming tools, running subagents).
+		if (subagent) subagent.onExecuting(toolCall.id);
+		else this.setExecutingToolCall(conversationId, toolCall.id, true);
 
 		try {
 			execution =
@@ -708,6 +802,8 @@ class AgenticStore {
 							context,
 							conversationId,
 							effectiveModel,
+							flow,
+							streamShellOutput: Boolean(subagent),
 							toolCall
 						});
 		} catch (error) {
@@ -718,7 +814,8 @@ class AgenticStore {
 				isError: true
 			};
 		} finally {
-			this.updateSession(conversationId, { executingToolCallId: null });
+			if (subagent) subagent.onExecuting(null);
+			else this.setExecutingToolCall(conversationId, toolCall.id, false);
 		}
 
 		const durationMs = performance.now() - toolStartTime;
@@ -726,7 +823,7 @@ class AgenticStore {
 
 		return {
 			content: cleanedResult,
-			details: attachments,
+			details: { attachments, subagentTrace: execution.subagentTrace } satisfies ToolResultDetails,
 			durationMs,
 			isError: execution.isError,
 			parts: await toolResultMediaParts(
@@ -799,7 +896,7 @@ class AgenticStore {
 	 * ChatService as the harness's inference client: one streamed completion
 	 * per turn, its callbacks turned into events.
 	 */
-	private inferenceClient(options: AgenticFlowOptions, conversationId: string): InferenceClient {
+	private inferenceClient(options: AgenticFlowOptions, conversationId?: string): InferenceClient {
 		return {
 			stream: ({ messages, signal, tools }) => {
 				const events = createAsyncQueue<InferenceEvent>();
@@ -882,6 +979,127 @@ class AgenticStore {
 		}
 
 		return cleanups;
+	}
+
+	/**
+	 * Run a subagent: the same harness on a fresh context with the flow's tools
+	 * but this one. It asks the user through the gates of the conversation, and
+	 * the stop signal of the flow stops it. Its steps go to the live trace while
+	 * it runs, and to the result when it is done.
+	 */
+	private async runSubagent(params: {
+		context: ToolContext;
+		conversationId: string;
+		effectiveModel: string;
+		flow: ToolFlow;
+		toolCall: ToolCall;
+	}): Promise<ToolExecutionResult> {
+		const { context, conversationId, effectiveModel, flow, toolCall } = params;
+		const { signal } = context;
+
+		let args: ReturnType<typeof parseSubagentArgs>;
+
+		try {
+			args = parseSubagentArgs(parseToolArguments(toolCall.function.arguments));
+		} catch (error) {
+			return {
+				content: `Error: ${error instanceof Error ? error.message : String(error)}`,
+				isError: true
+			};
+		}
+
+		const cwd = conversationCwd(conversationId);
+		const label = formatSubagentLabel(args.description);
+		const traceKey = `${conversationId}:${toolCall.id}`;
+		const collector = createSubagentTraceCollector();
+		const tools = flow.tools.filter(
+			(tool) => tool.function.name !== BuiltInTool.BROWSER_RUN_SUBAGENT
+		);
+
+		let executingToolCallId: string | null = null;
+
+		const publish = () =>
+			this.liveSubagentTraces.set(traceKey, {
+				executingToolCallId,
+				sections: collector.snapshot()
+			});
+		const harnessTools: Tool[] = tools.map((definition) => ({
+			definition,
+			execute: (innerCall, innerContext) =>
+				this.executeTool({
+					callbacks: {},
+					context: innerContext,
+					conversationId,
+					effectiveModel,
+					flow: { ...flow, tools },
+					subagent: {
+						label,
+						onExecuting: (id) => {
+							executingToolCallId = id;
+							publish();
+						}
+					},
+					toolCall: innerCall
+				})
+		}));
+		const home = cwd ? await toolsStore.resolveServerHome() : null;
+		// no conversation id: the subagent must not take over the server stream of the conversation
+		const harness = createHarness(this.inferenceClient(flow.options));
+		const events = harness.run(
+			buildSubagentMessages(args.prompt, cwd, home),
+			harnessTools,
+			signal,
+			{
+				interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
+				maxTurns: flow.agenticConfig.maxTurns,
+				onTurnLimit: async () => {
+					const shouldContinue = await this.gates.requestContinue(conversationId, signal, label);
+
+					await new Promise((r) => setTimeout(r, 0));
+
+					return shouldContinue;
+				}
+			}
+		);
+
+		publish();
+
+		try {
+			for await (const event of events) {
+				if (event.type === HarnessEventType.ERROR) throw event.error;
+
+				collector.apply(event, cwd);
+				publish();
+			}
+
+			throwIfAborted(signal);
+		} catch (error) {
+			if (isAbortError(error) || signal?.aborted) throw error;
+
+			return {
+				content: `Error: ${error instanceof Error ? error.message : String(error)}`,
+				isError: true,
+				subagentTrace: collector.finalize().sections
+			};
+		}
+
+		const { finalText, sections } = collector.finalize();
+
+		return { content: finalText, isError: false, subagentTrace: sections };
+	}
+
+	private setExecutingToolCall(
+		conversationId: string,
+		toolCallId: string,
+		executing: boolean
+	): void {
+		const current = this.getSession(conversationId).executingToolCallIds;
+		const ids = executing ? [...current, toolCallId] : current.filter((id) => id !== toolCallId);
+
+		this.updateSession(conversationId, {
+			executingToolCallId: ids.at(-1) ?? null,
+			executingToolCallIds: ids
+		});
 	}
 
 	/**

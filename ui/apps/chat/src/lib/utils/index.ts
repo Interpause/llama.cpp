@@ -382,6 +382,14 @@ export {
 	toolActivityOf
 } from './compaction';
 
+// Subagent tool: args, start messages and the trace of its run
+export {
+	buildSubagentMessages,
+	createSubagentTraceCollector,
+	formatSubagentLabel,
+	parseSubagentArgs
+} from './subagent';
+
 // Sandbox tool definition
 export { buildSandboxToolDefinition } from './sandbox-tool';
 

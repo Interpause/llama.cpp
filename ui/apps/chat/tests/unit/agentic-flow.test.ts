@@ -592,6 +592,166 @@ describe('agentic flow', () => {
 		expect(names().slice(-1)).toEqual(['onFlowComplete']);
 		expect(requests).toHaveLength(1);
 	});
+
+	it('runs a subagent with isolated context, no recursion, and persisted trace', async () => {
+		vi.spyOn(toolsStore, 'getEnabledToolsForLLM').mockReturnValue([
+			{ function: { name: BuiltInTool.BROWSER_GET_DATETIME, parameters: {} }, type: 'function' },
+			{ function: { name: BuiltInTool.BROWSER_RUN_SUBAGENT, parameters: {} }, type: 'function' }
+		]);
+		vi.spyOn(toolsStore, 'getToolSource').mockReturnValue(ToolSource.BROWSER);
+
+		const sentRequests: Array<{
+			convId?: string;
+			messages: ApiChatMessageData[];
+			toolNames: string[];
+		}> = [];
+
+		vi.spyOn(ChatService, 'sendMessage').mockImplementation(
+			async (messages, options, conversationId) => {
+				const opts = options as StreamOptions & { tools?: Array<{ function: { name: string } }> };
+
+				sentRequests.push({
+					convId: conversationId,
+					messages: structuredClone(messages) as ApiChatMessageData[],
+					toolNames: (opts.tools ?? []).map((t) => t.function.name)
+				});
+
+				if (sentRequests.length === 1) {
+					opts.onToolCallChunk?.(
+						JSON.stringify([
+							{
+								function: {
+									arguments: JSON.stringify({ description: 'Check time', prompt: 'Get the time' }),
+									name: BuiltInTool.BROWSER_RUN_SUBAGENT
+								},
+								id: 'sub_0'
+							}
+						])
+					);
+				} else if (sentRequests.length === 2) {
+					opts.onToolCallChunk?.(toolCalls(BuiltInTool.BROWSER_GET_DATETIME));
+				} else if (sentRequests.length === 3) {
+					opts.onChunk?.('Subagent says noon.');
+				} else {
+					opts.onChunk?.('Parent got: noon.');
+				}
+			}
+		);
+
+		const { callbacks, named } = recorder();
+
+		expect(await runFlow(callbacks)).toEqual({ handled: true });
+
+		// subagent requests omit conversationId and exclude run_subagent
+		expect(sentRequests[1].convId).toBeUndefined();
+		expect(sentRequests[1].toolNames).toEqual([BuiltInTool.BROWSER_GET_DATETIME]);
+		expect(sentRequests[1].messages.map((m) => m.role)).toEqual(['system', 'user']);
+
+		// parent receives only the final text, while DB stores the subagent trace
+		const [, toolCallId, resultText, extras, toolCwd, subagentTrace] =
+			named('createToolResultMessage')[0];
+
+		expect([toolCallId, resultText, extras, toolCwd]).toEqual([
+			'sub_0',
+			'Subagent says noon.',
+			undefined,
+			undefined
+		]);
+		expect(subagentTrace).toHaveLength(2);
+		expect(sentRequests[3].messages.at(-1)).toEqual({
+			content: 'Subagent says noon.',
+			role: 'tool',
+			tool_call_id: 'sub_0'
+		});
+		expect(agenticStore.getLiveSubagentTrace(CONV_ID, 'sub_0')).toBeNull();
+	});
+
+	it('runs parallel subagents, queues permissions/continue, and stops all on abort', async () => {
+		vi.spyOn(toolsStore, 'getEnabledToolsForLLM').mockReturnValue([
+			{
+				function: { name: BuiltInTool.SERVER_EXEC_SHELL_COMMAND, parameters: {} },
+				type: 'function'
+			},
+			{ function: { name: BuiltInTool.BROWSER_RUN_SUBAGENT, parameters: {} }, type: 'function' }
+		]);
+		vi.spyOn(toolsStore, 'getToolSource').mockImplementation((name) =>
+			name === BuiltInTool.BROWSER_RUN_SUBAGENT ? ToolSource.BROWSER : ToolSource.SERVER
+		);
+		vi.mocked(permissionsStore.hasTool).mockImplementation(
+			(key) => key === BuiltInTool.BROWSER_RUN_SUBAGENT || key === 'tool-key'
+		);
+
+		let step = 0;
+
+		vi.spyOn(ChatService, 'sendMessage').mockImplementation(async (_messages, options) => {
+			const opts = options as StreamOptions;
+			const callIndex = step++;
+
+			if (callIndex === 0) {
+				opts.onToolCallChunk?.(
+					JSON.stringify([
+						{
+							function: {
+								arguments: JSON.stringify({ description: 'First', prompt: 'A' }),
+								name: BuiltInTool.BROWSER_RUN_SUBAGENT
+							},
+							id: 'sub_1'
+						},
+						{
+							function: {
+								arguments: JSON.stringify({ description: 'Second', prompt: 'B' }),
+								name: BuiltInTool.BROWSER_RUN_SUBAGENT
+							},
+							id: 'sub_2'
+						}
+					])
+				);
+			} else {
+				// both subagents request exec_shell_command
+				opts.onToolCallChunk?.(
+					JSON.stringify([
+						{
+							function: {
+								arguments: JSON.stringify({ command: `echo ${callIndex}` }),
+								name: BuiltInTool.SERVER_EXEC_SHELL_COMMAND
+							},
+							id: `cmd_${callIndex}`
+						}
+					])
+				);
+			}
+		});
+
+		const controller = new AbortController();
+		const { callbacks } = recorder();
+		const flow = runFlow(callbacks, controller.signal);
+
+		// First subagent call is auto-allowed only if permissionKey matches; mock hasTool false for shell
+		vi.mocked(permissionsStore.hasTool).mockImplementation((key) => key === 'browser:run_subagent');
+		vi.spyOn(toolsStore, 'getPermissionKey').mockImplementation((name) =>
+			name === BuiltInTool.BROWSER_RUN_SUBAGENT
+				? 'browser:run_subagent'
+				: 'server:exec_shell_command'
+		);
+
+		await vi.waitFor(() =>
+			expect(agenticStore.getPendingPermissionRequest(CONV_ID)).toMatchObject({
+				command: 'echo 1',
+				subagentLabel: 'Subagent (First)',
+				toolName: BuiltInTool.SERVER_EXEC_SHELL_COMMAND
+			})
+		);
+		expect(agenticStore.getExecutingToolCallIds(CONV_ID)).toEqual(['sub_1', 'sub_2']);
+
+		// abort stops both parallel subagents and clears queued permissions & live traces
+		controller.abort();
+		await flow;
+
+		expect(agenticStore.getPendingPermissionRequest(CONV_ID)).toBeNull();
+		expect(agenticStore.getExecutingToolCallIds(CONV_ID)).toEqual([]);
+		expect(agenticStore.getLiveSubagentTrace(CONV_ID, 'sub_1')).toBeNull();
+		expect(agenticStore.getLiveSubagentTrace(CONV_ID, 'sub_2')).toBeNull();
+	});
 });
 
 describe('agentic flow with extensions', () => {
