@@ -4,7 +4,9 @@
  * Owns the state the loop waits on between turns: tool permission requests,
  * turn-limit continue prompts and queued steering messages. The loop awaits
  * requestPermission/requestContinue; the UI resolves them through
- * resolvePermission/resolveContinue. Owned by agenticStore, no host coupling.
+ * resolvePermission/resolveContinue. Parallel subagents can ask at the same
+ * time, so requests wait in a queue per conversation and the UI shows the
+ * first. Owned by agenticStore, no host coupling.
  */
 
 import { ToolPermissionDecision } from '#lib/enums/index.ts';
@@ -14,21 +16,33 @@ import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type {
 	DatabaseMessageExtra,
+	PendingContinueRequest,
 	PendingPermissionRequest,
 	SteeringMessage
 } from '#lib/types/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
-export class AgenticGates {
-	/** Resolve functions for pending continue Promises; nothing derives from this map */
-	private continueResolvers = new SvelteMap<string, (shouldContinue: boolean) => void>();
-	/** Dedicated reactive state for pending continue requests (turn limit reached) */
-	private pendingContinueRequests = new SvelteMap<string, boolean>();
+interface PermissionEntry {
+	permissionKey: string | null;
+	request: PendingPermissionRequest;
+	resolve: (decision: ToolPermissionDecision) => void;
+}
 
-	/** Dedicated reactive state for pending permission requests (ensures immediate UI updates) */
+interface ContinueEntry {
+	request: PendingContinueRequest;
+	resolve: (shouldContinue: boolean) => void;
+}
+
+export class AgenticGates {
+	/** Waiting continue requests per conversation; the first one is shown */
+	private continueQueues = new SvelteMap<string, ContinueEntry[]>();
+	/** Dedicated reactive state: the continue request shown (turn limit reached) */
+	private pendingContinueRequests = new SvelteMap<string, PendingContinueRequest | null>();
+
+	/** Dedicated reactive state: the permission request shown (ensures immediate UI updates) */
 	private pendingPermissions = new SvelteMap<string, PendingPermissionRequest | null>();
-	/** Resolve functions for pending permission Promises; nothing derives from this map */
-	private permissionResolvers = new SvelteMap<string, (decision: ToolPermissionDecision) => void>();
+	/** Waiting permission requests per conversation; the first one is shown */
+	private permissionQueues = new SvelteMap<string, PermissionEntry[]>();
 
 	/** Reactive: queued steering messages to inject between turns */
 	private steeringMessages = new SvelteMap<string, SteeringMessage>();
@@ -37,10 +51,16 @@ export class AgenticGates {
 	 * Drop all pending gate state for a conversation, e.g. when a flow exits.
 	 */
 	clear(conversationId: string): void {
+		for (const entry of this.permissionQueues.get(conversationId) ?? []) {
+			entry.resolve(ToolPermissionDecision.DENY);
+		}
+
+		for (const entry of this.continueQueues.get(conversationId) ?? []) entry.resolve(false);
+
+		this.permissionQueues.delete(conversationId);
+		this.continueQueues.delete(conversationId);
 		this.pendingPermissions.set(conversationId, null);
-		this.permissionResolvers.delete(conversationId);
-		this.pendingContinueRequests.set(conversationId, false);
-		this.continueResolvers.delete(conversationId);
+		this.pendingContinueRequests.set(conversationId, null);
 		this.steeringMessages.delete(conversationId);
 	}
 
@@ -65,8 +85,8 @@ export class AgenticGates {
 		return msg;
 	}
 
-	getPendingContinueRequest(conversationId: string): boolean {
-		return this.pendingContinueRequests.get(conversationId) ?? false;
+	getPendingContinueRequest(conversationId: string): PendingContinueRequest | null {
+		return this.pendingContinueRequests.get(conversationId) ?? null;
 	}
 
 	getPendingPermissionRequest(conversationId: string): PendingPermissionRequest | null {
@@ -97,32 +117,31 @@ export class AgenticGates {
 		this.steeringMessages.set(conversationId, { content, extras });
 	}
 
-	async requestContinue(conversationId: string, signal?: AbortSignal): Promise<boolean> {
-		this.pendingContinueRequests.set(conversationId, true);
+	async requestContinue(
+		conversationId: string,
+		signal?: AbortSignal,
+		label?: string
+	): Promise<boolean> {
+		if (signal?.aborted) return false;
 
 		return new Promise<boolean>((resolve) => {
-			if (signal?.aborted) {
-				this.pendingContinueRequests.set(conversationId, false);
-				resolve(false);
+			const entry: ContinueEntry = { request: label ? { label } : {}, resolve };
+			const queue = this.continueQueues.get(conversationId) ?? [];
 
-				return;
-			}
-
-			this.continueResolvers.set(conversationId, (shouldContinue) => {
-				this.pendingContinueRequests.set(conversationId, false);
-				resolve(shouldContinue);
-			});
+			queue.push(entry);
+			this.continueQueues.set(conversationId, queue);
+			this.syncContinue(conversationId);
 
 			signal?.addEventListener(
 				'abort',
 				() => {
-					const resolver = this.continueResolvers.get(conversationId);
+					const index = queue.indexOf(entry);
 
-					if (resolver) {
-						this.continueResolvers.delete(conversationId);
-						this.pendingContinueRequests.set(conversationId, false);
-						resolve(false);
-					}
+					if (index < 0) return;
+
+					queue.splice(index, 1);
+					this.syncContinue(conversationId);
+					resolve(false);
 				},
 				{ once: true }
 			);
@@ -134,7 +153,8 @@ export class AgenticGates {
 		toolName: string,
 		serverLabel: string,
 		toolCallId: string,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		options?: { command?: string; subagentLabel?: string }
 	): Promise<ToolPermissionDecision> {
 		const permissionKey = toolsStore.getPermissionKey(toolName);
 		// the run's own conversation decides, not the one on screen: a run goes on in the background
@@ -150,47 +170,36 @@ export class AgenticGates {
 			return ToolPermissionDecision.ONCE;
 		}
 
-		this.pendingPermissions.set(conversationId, { serverLabel, toolCallId, toolName });
+		if (signal?.aborted) return ToolPermissionDecision.DENY;
 
 		return new Promise<ToolPermissionDecision>((resolve) => {
-			if (signal?.aborted) {
-				this.pendingPermissions.set(conversationId, null);
-				resolve(ToolPermissionDecision.DENY);
+			const entry: PermissionEntry = {
+				permissionKey,
+				request: {
+					command: options?.command,
+					serverLabel,
+					subagentLabel: options?.subagentLabel,
+					toolCallId,
+					toolName
+				},
+				resolve
+			};
+			const queue = this.permissionQueues.get(conversationId) ?? [];
 
-				return;
-			}
-
-			this.permissionResolvers.set(conversationId, (decision) => {
-				this.pendingPermissions.set(conversationId, null);
-
-				if (decision === ToolPermissionDecision.ALWAYS && permissionKey) {
-					permissionsStore.allowTool(permissionKey);
-				} else if (decision === ToolPermissionDecision.ALWAYS_SERVER) {
-					const serverToolKeys = toolsStore.allTools
-						.filter((t) =>
-							t.serverName
-								? t.serverName === serverLabel
-								: toolsStore.getToolServerLabel(t.definition.function.name) === serverLabel
-						)
-						.map((t) => toolsStore.getPermissionKey(t.definition.function.name)!)
-						.filter((k): k is string => k !== null);
-
-					permissionsStore.allowTools(serverToolKeys);
-				}
-
-				resolve(decision);
-			});
+			queue.push(entry);
+			this.permissionQueues.set(conversationId, queue);
+			this.syncPermission(conversationId);
 
 			signal?.addEventListener(
 				'abort',
 				() => {
-					const resolver = this.permissionResolvers.get(conversationId);
+					const index = queue.indexOf(entry);
 
-					if (resolver) {
-						this.permissionResolvers.delete(conversationId);
-						this.pendingPermissions.set(conversationId, null);
-						resolve(ToolPermissionDecision.DENY);
-					}
+					if (index < 0) return;
+
+					queue.splice(index, 1);
+					this.syncPermission(conversationId);
+					resolve(ToolPermissionDecision.DENY);
 				},
 				{ once: true }
 			);
@@ -198,20 +207,61 @@ export class AgenticGates {
 	}
 
 	resolveContinue(conversationId: string, shouldContinue: boolean): void {
-		const resolver = this.continueResolvers.get(conversationId);
+		const entry = this.continueQueues.get(conversationId)?.shift();
 
-		if (resolver) {
-			this.continueResolvers.delete(conversationId);
-			resolver(shouldContinue);
-		}
+		if (!entry) return;
+
+		this.syncContinue(conversationId);
+		entry.resolve(shouldContinue);
 	}
 
 	resolvePermission(conversationId: string, decision: ToolPermissionDecision): void {
-		const resolver = this.permissionResolvers.get(conversationId);
+		const queue = this.permissionQueues.get(conversationId);
+		const entry = queue?.shift();
 
-		if (resolver) {
-			this.permissionResolvers.delete(conversationId);
-			resolver(decision);
+		if (!queue || !entry) return;
+
+		if (decision === ToolPermissionDecision.ALWAYS && entry.permissionKey) {
+			permissionsStore.allowTool(entry.permissionKey);
+		} else if (decision === ToolPermissionDecision.ALWAYS_SERVER) {
+			const { serverLabel } = entry.request;
+			const serverToolKeys = toolsStore.allTools
+				.filter((t) =>
+					t.serverName
+						? t.serverName === serverLabel
+						: toolsStore.getToolServerLabel(t.definition.function.name) === serverLabel
+				)
+				.map((t) => toolsStore.getPermissionKey(t.definition.function.name)!)
+				.filter((k): k is string => k !== null);
+
+			permissionsStore.allowTools(serverToolKeys);
 		}
+
+		entry.resolve(decision);
+
+		// requests the choice now covers need no answer of their own
+		for (let i = queue.length - 1; i >= 0; i--) {
+			const key = queue[i].permissionKey;
+
+			if (key && permissionsStore.hasTool(key)) {
+				queue.splice(i, 1)[0].resolve(ToolPermissionDecision.ONCE);
+			}
+		}
+
+		this.syncPermission(conversationId);
+	}
+
+	private syncContinue(conversationId: string): void {
+		this.pendingContinueRequests.set(
+			conversationId,
+			this.continueQueues.get(conversationId)?.[0]?.request ?? null
+		);
+	}
+
+	private syncPermission(conversationId: string): void {
+		this.pendingPermissions.set(
+			conversationId,
+			this.permissionQueues.get(conversationId)?.[0]?.request ?? null
+		);
 	}
 }

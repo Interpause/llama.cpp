@@ -1,3 +1,4 @@
+import type { AgenticSection } from './agentic';
 import type { ApiChatCompletionToolCall, ApiChatMessageData } from './api';
 import type { DatabaseMessage, DatabaseMessageExtra } from './database';
 import type {
@@ -174,7 +175,8 @@ export interface ChatStreamCallbacks {
 		toolCallId: string,
 		content: string,
 		extras?: DatabaseMessageExtra[],
-		toolCwd?: string
+		toolCwd?: string,
+		subagentTrace?: AgenticSection[]
 	) => Promise<DatabaseMessage>;
 	updateToolResultMessage?: (
 		messageId: string,

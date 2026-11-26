@@ -63,9 +63,24 @@ export type AgenticAssistantMessage = Extract<AgenticMessage, { role: MessageRol
  * card can show what would run, not a same-named call sitting next to it.
  */
 export interface PendingPermissionRequest {
+	/** The shell command of the call, shown in full */
+	command?: string;
 	serverLabel: string;
+	/** Set when a subagent asks */
+	subagentLabel?: string;
 	toolCallId: string;
 	toolName: string;
+}
+
+export interface PendingContinueRequest {
+	/** Set when a subagent asks */
+	label?: string;
+}
+
+/** The live steps of a running run_subagent call. */
+export interface SubagentLiveTrace {
+	executingToolCallId: string | null;
+	sections: AgenticSection[];
 }
 
 /**
@@ -84,6 +99,8 @@ export interface AgenticSession {
 	 *  matching tool renderer flip into live-update mode while chunks
 	 *  arrive; cleared when the tool's terminal event lands. */
 	executingToolCallId: string | null;
+	/** Every call running now, as run_subagent calls of one turn run in parallel */
+	executingToolCallIds: string[];
 	/** Live LLM token totals of the running flow: completed turns plus the
 	 *  in-flight turn's streamed counts; null when idle. */
 	liveLlm: ChatMessageAgenticTimings['llm'] | null;
@@ -128,7 +145,8 @@ export interface AgenticFlowCallbacks {
 		toolCallId: string,
 		content: string,
 		extras?: DatabaseMessageExtra[],
-		toolCwd?: string
+		toolCwd?: string,
+		subagentTrace?: AgenticSection[]
 	) => Promise<DatabaseMessage>;
 	/** Update an already-created tool result message. Used while a streaming
 	 *  tool (e.g. exec_shell_command) accumulates output chunks before its
@@ -218,6 +236,8 @@ export interface AgenticSection {
 	/** Working directory the tool call ran with (from the tool result
 	 *  message), shown by the exec_shell_command renderer. */
 	toolCwd?: string;
+	/** Steps of a run_subagent call, from its result message */
+	subagentTrace?: AgenticSection[];
 	/** ID of the model-side tool call (matches tool_calls[i].id). Lets
 	 *  downstream consumers correlate a section with the agentic loop's
 	 *  currently-executing tool, e.g. to drive live-streaming UI state

@@ -81,6 +81,7 @@ function deriveSingleTurnSections(
 
 		sections.push({
 			content: resultMsg?.content || '',
+			subagentTrace: resultMsg?.subagentTrace,
 			toolArgs: tc.function?.arguments,
 			toolCallId: tc.id,
 			toolCwd: resultMsg?.toolCwd,
@@ -117,6 +118,7 @@ interface TurnSectionsCacheEntry {
 	toolCalls: string | undefined;
 	toolMessageContents: (string | undefined)[];
 	toolMessageExtras: (DatabaseMessageExtra[] | undefined)[];
+	toolMessageSubagentTraces: (AgenticSection[] | undefined)[];
 	toolMessages: DatabaseMessage[];
 	sections: AgenticSection[];
 }
@@ -145,6 +147,8 @@ function isTurnCacheValid(
 		if (entry.toolMessageContents[i] !== toolMessages[i].content) return false;
 
 		if (entry.toolMessageExtras[i] !== toolMessages[i].extra) return false;
+
+		if (entry.toolMessageSubagentTraces[i] !== toolMessages[i].subagentTrace) return false;
 	}
 
 	return true;
@@ -187,7 +191,8 @@ function deriveTurnSections(
 		toolCalls: message.toolCalls,
 		toolMessageContents: toolMessages.map((tm) => tm.content),
 		toolMessageExtras: toolMessages.map((tm) => tm.extra),
-		toolMessages
+		toolMessages,
+		toolMessageSubagentTraces: toolMessages.map((tm) => tm.subagentTrace)
 	});
 
 	return sections;

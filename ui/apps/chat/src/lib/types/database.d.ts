@@ -1,5 +1,6 @@
 import type { ToolActivity } from '@ggml-org/llama-harness';
 import { AttachmentType, ReasoningEffort, ToolSource } from '#lib/enums/index.ts';
+import type { AgenticSection } from '#lib/types/agentic.js';
 import type { ChatMessageTimings, ChatMessageType, ChatRole } from '#lib/types/chat.js';
 import type { Group } from '#lib/types/groups.js';
 
@@ -145,6 +146,8 @@ export interface DatabaseMessage {
 	toolCallId?: string;
 	/** Working directory the tool call ran with (sent via the x-tool-cwd header), stored per call so the UI can show it accurately even after the conversation cwd changes */
 	toolCwd?: string;
+	/** The steps of a run_subagent call, kept for the trace; never sent to the model */
+	subagentTrace?: AgenticSection[];
 	/** Internal flag marking a UI-generated message (e.g. a cwd change). The row is sent to the model as a "user" turn so chat templates accept it; the flag is only read by the renderer. */
 	isSynthetic?: boolean;
 	/** Steps a compaction node keeps as written before it, read by the model after its summary */

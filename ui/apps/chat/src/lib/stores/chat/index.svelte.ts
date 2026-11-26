@@ -44,6 +44,7 @@ import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { AgenticToolPolicy } from '#lib/types/agentic.js';
 import type {
+	AgenticSection,
 	ApiChatMessageData,
 	ChatMessageCompactionTimings,
 	ChatMessagePromptProgress,
@@ -1124,7 +1125,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				toolCallId: string,
 				content: string,
 				extras?: DatabaseMessageExtra[],
-				toolCwd?: string
+				toolCwd?: string,
+				subagentTrace?: AgenticSection[]
 			) => {
 				const msg = await DatabaseService.createMessageBranch(
 					{
@@ -1133,6 +1135,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 						convId,
 						extra: extras,
 						role: MessageRole.TOOL,
+						subagentTrace,
 						timestamp: Date.now(),
 						toolCallId,
 						toolCalls: '',

@@ -1,3 +1,4 @@
+import type { AgenticSection } from './agentic';
 import type {
 	BackgroundTasksServerEvent,
 	BackgroundTaskStatus,
@@ -159,4 +160,6 @@ export interface ServerToolInfo {
 export interface ToolExecutionResult {
 	content: string;
 	isError: boolean;
+	/** Set by run_subagent: the steps of the subagent */
+	subagentTrace?: AgenticSection[];
 }

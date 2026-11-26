@@ -182,6 +182,8 @@ export type {
 	AgenticFlowResult,
 	SteeringMessage,
 	PendingPermissionRequest,
+	PendingContinueRequest,
+	SubagentLiveTrace,
 	AgenticSection,
 	ToolResultLine,
 	ContinueIntent
