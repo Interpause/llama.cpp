@@ -1,4 +1,4 @@
-import type { HarnessEvent } from '@ggml-org/llama-harness';
+import { type HarnessEvent, TraceStepType } from '@ggml-org/llama-harness';
 
 /**
  * OpenAI-compatible tool call type.
@@ -7,8 +7,14 @@ export enum ToolCallType {
 	FUNCTION = 'function'
 }
 
-/** Types of sections in agentic content display: the harness's trace step types. */
-export { TraceStepType as AgenticSectionType } from '@ggml-org/llama-harness';
+/** Types of sections in agentic content display: the harness's trace step types plus subagent compaction rows. */
+export const AgenticSectionType = {
+	...TraceStepType,
+	COMPACTION: 'compaction',
+	COMPACTION_PENDING: 'compaction_pending'
+} as const;
+
+export type AgenticSectionType = (typeof AgenticSectionType)[keyof typeof AgenticSectionType];
 
 /**
  * How a Continue click on an assistant message resumes generation.

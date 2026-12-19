@@ -56,6 +56,7 @@ export function createSubagentTraceCollector() {
 
 	let turnStart = 0;
 	let lastText = '';
+	let prevLastText = '';
 	let hitTurnLimit = false;
 
 	const lastOfTurn = (type: AgenticSectionType) =>
@@ -81,6 +82,7 @@ export function createSubagentTraceCollector() {
 			switch (event.type) {
 				case HarnessEventType.TURN_START:
 					turnStart = sections.length;
+					prevLastText = lastText;
 
 					break;
 
@@ -183,10 +185,76 @@ export function createSubagentTraceCollector() {
 			}
 		},
 
+		/** Drops the current turn's sections and restores lastText when an overflow retry discards the attempt. */
+		discardPendingTurn(): void {
+			sections.length = turnStart;
+			lastText = prevLastText;
+		},
+
+		/** Appends a pending compaction row while the subagent summarizes its history. */
+		startCompaction(tokensBefore?: number): void {
+			sections.push({
+				compactionTokensBefore: tokensBefore,
+				content: '',
+				type: AgenticSectionType.COMPACTION_PENDING
+			});
+		},
+
+		/** Streams summary text into the active pending compaction row. */
+		updateCompaction(content: string): void {
+			for (let i = sections.length - 1; i >= 0; i--) {
+				if (sections[i].type === AgenticSectionType.COMPACTION_PENDING) {
+					sections[i].content = content;
+
+					break;
+				}
+			}
+		},
+
+		/** Finalizes the active pending compaction row with its completed summary. */
+		finishCompaction(summary: string): void {
+			for (let i = sections.length - 1; i >= 0; i--) {
+				if (sections[i].type === AgenticSectionType.COMPACTION_PENDING) {
+					sections[i].content = summary;
+					sections[i].type = AgenticSectionType.COMPACTION;
+
+					break;
+				}
+			}
+		},
+
+		/** Marks the active pending compaction row as failed so the error stays visible. */
+		failCompaction(error: string): void {
+			for (let i = sections.length - 1; i >= 0; i--) {
+				if (sections[i].type === AgenticSectionType.COMPACTION_PENDING) {
+					sections[i].compactionError = error;
+					sections[i].content = error;
+					sections[i].type = AgenticSectionType.COMPACTION;
+
+					break;
+				}
+			}
+		},
+
+		/** Drops the active pending compaction row when summarization aborts or has nothing to do. */
+		cancelCompaction(): void {
+			for (let i = sections.length - 1; i >= 0; i--) {
+				if (sections[i].type === AgenticSectionType.COMPACTION_PENDING) {
+					sections.splice(i, 1);
+
+					break;
+				}
+			}
+		},
+
 		/** The run is over: nothing is pending any more, and the last answer goes back to the parent. */
 		finalize(): { finalText: string; sections: AgenticSection[] } {
-			for (const section of sections) {
-				if (section.type === AgenticSectionType.REASONING_PENDING) {
+			for (let i = sections.length - 1; i >= 0; i--) {
+				const section = sections[i];
+
+				if (section.type === AgenticSectionType.COMPACTION_PENDING) {
+					sections.splice(i, 1);
+				} else if (section.type === AgenticSectionType.REASONING_PENDING) {
 					section.type = AgenticSectionType.REASONING;
 				} else if (
 					section.type === AgenticSectionType.TOOL_CALL_PENDING ||

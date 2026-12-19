@@ -122,4 +122,53 @@ describe('subagent utils', () => {
 		limited.apply({ reason: 'turn_limit', type: HarnessEventType.DONE });
 		expect(limited.finalize().finalText).toBe(`Partial\n\n${SUBAGENT_TURN_LIMIT_NOTICE}`);
 	});
+
+	it('tracks compaction sections, failures, and drops unfinished ones on cancel or finalize', () => {
+		const collector = createSubagentTraceCollector();
+
+		collector.startCompaction(12000);
+		collector.updateCompaction('partial ');
+		collector.finishCompaction('summary text');
+		collector.startCompaction(10000);
+		collector.failCompaction('summary truncated');
+		collector.startCompaction(8000);
+		collector.cancelCompaction();
+		collector.startCompaction(9000);
+
+		const { sections } = collector.finalize();
+
+		expect(sections).toEqual([
+			{
+				compactionTokensBefore: 12000,
+				content: 'summary text',
+				type: AgenticSectionType.COMPACTION
+			},
+			{
+				compactionError: 'summary truncated',
+				compactionTokensBefore: 10000,
+				content: 'summary truncated',
+				type: AgenticSectionType.COMPACTION
+			}
+		]);
+	});
+
+	it('discards pending turn sections and restores lastText on discardPendingTurn', () => {
+		const collector = createSubagentTraceCollector();
+
+		collector.apply({ turn: 1, type: HarnessEventType.TURN_START });
+		collector.apply({ content: 'Earlier answer', final: true, type: HarnessEventType.MESSAGE });
+		collector.apply({ turn: 2, type: HarnessEventType.TURN_START });
+		collector.apply({ delta: 'thinking...', type: HarnessEventType.REASONING });
+		collector.apply({
+			toolCalls: [{ function: { arguments: '{"pa', name: 'read_file' }, id: 'c_partial' }],
+			type: HarnessEventType.TOOL_CALL_DELTA
+		});
+
+		collector.discardPendingTurn();
+
+		const { finalText, sections } = collector.finalize();
+
+		expect(finalText).toBe('Earlier answer');
+		expect(sections).toEqual([{ content: 'Earlier answer', type: AgenticSectionType.TEXT }]);
+	});
 });

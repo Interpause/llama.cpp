@@ -6,13 +6,14 @@
 	import { setToolCallElapsedContext } from './tool-call-elapsed';
 	import ToolCallBlock from './ToolCallBlock.svelte';
 	import ToolCallTitle from './ToolCallTitle.svelte';
+	import { AlertTriangle, FoldVertical, Loader2 } from '@lucide/svelte';
 	import { groupToolCallRuns, isToolCallStep } from '@ggml-org/llama-harness';
 	import { CollapsibleContentBlock, MarkdownContent } from '#lib/components/app/index.ts';
 	import { TOOL_CALL_GROUP_MIN_CALLS } from '#lib/constants/index.ts';
 	import { AgenticSectionType, BuiltInTool } from '#lib/enums/index.ts';
 	import { agenticStore, settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, DatabaseMessageExtra } from '#lib/types/index.ts';
-	import { isSectionExpandedByDefault, toolCallShownArg } from '#lib/utils/index.ts';
+	import { formatNumber, isSectionExpandedByDefault, toolCallShownArg } from '#lib/utils/index.ts';
 	import { describeToolActivity, summarizeToolCalls } from '#lib/utils/tool-call-phrasing.ts';
 
 	interface Props {
@@ -120,6 +121,36 @@
 			open={isInnerExpanded(index, inner)}
 			section={inner}
 		/>
+	{:else if inner.type === AgenticSectionType.COMPACTION || inner.type === AgenticSectionType.COMPACTION_PENDING}
+		{@const isPending = inner.type === AgenticSectionType.COMPACTION_PENDING}
+		{@const hasError = !isPending && Boolean(inner.compactionError)}
+		{@const hasBody = inner.content.trim().length > 0}
+		{@const compactionTitle = isPending
+			? hasBody
+				? 'Compacting conversation - Generating summary'
+				: 'Compacting conversation...'
+			: hasError
+				? 'Compaction failed'
+				: inner.compactionTokensBefore
+					? `Conversation compacted from ${formatNumber(inner.compactionTokensBefore)}`
+					: 'Conversation compacted'}
+		<CollapsibleContentBlock
+			class="my-1"
+			collapsible={!isPending && hasBody}
+			flushBody
+			icon={isPending ? Loader2 : hasError ? AlertTriangle : FoldVertical}
+			iconClass={isPending ? 'size-icon-sm animate-spin' : 'size-icon-sm'}
+			open={isPending || hasError}
+			shimmerTitle={isPending}
+			title={compactionTitle}
+			variant="divider"
+		>
+			{#if hasError}
+				<div class="text-body-sm text-destructive">{inner.compactionError}</div>
+			{:else}
+				<MarkdownContent class="text-muted-foreground" content={inner.content} />
+			{/if}
+		</CollapsibleContentBlock>
 	{:else if isToolCallStep(inner)}
 		<ChatMessageToolCallBlock
 			attachments={inner.toolResultExtras}

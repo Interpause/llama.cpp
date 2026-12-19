@@ -16,7 +16,7 @@ vi.mock('#lib/utils/cap-img-size.ts', () => ({
 
 import { activateBuiltInTools, BUILT_IN_TOOLS_ID } from '../helpers/built-in-tools';
 import { isContextOverflowError } from '@ggml-org/llama-harness';
-import { COMPACTION } from '#lib/constants/index.ts';
+import { COMPACTION, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import {
 	BuiltInTool,
 	ContentPartType,
@@ -34,6 +34,7 @@ import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatStore } from '#lib/stores/chat/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
+import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { AgenticFlowCallbacks } from '#lib/types/agentic.js';
 import type { ApiChatMessageData } from '#lib/types/api.js';
@@ -751,6 +752,116 @@ describe('agentic flow', () => {
 		expect(agenticStore.getExecutingToolCallIds(CONV_ID)).toEqual([]);
 		expect(agenticStore.getLiveSubagentTrace(CONV_ID, 'sub_1')).toBeNull();
 		expect(agenticStore.getLiveSubagentTrace(CONV_ID, 'sub_2')).toBeNull();
+	});
+
+	it('recovers a subagent on context-end cutoff and summarizes without tools', async () => {
+		const originalAutoCompact = settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT];
+		const originalBudget = settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT];
+
+		settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] = true;
+		settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT] = 80;
+		vi.spyOn(modelsStore, 'contextSizeOf').mockReturnValue(1000);
+		vi.spyOn(toolsStore, 'getEnabledToolsForLLM').mockReturnValue([
+			{ function: { name: BuiltInTool.BROWSER_GET_DATETIME, parameters: {} }, type: 'function' },
+			{ function: { name: BuiltInTool.BROWSER_RUN_SUBAGENT, parameters: {} }, type: 'function' }
+		]);
+		vi.spyOn(toolsStore, 'getToolSource').mockReturnValue(ToolSource.BROWSER);
+		vi.spyOn(toolsStore, 'getPermissionKey').mockReturnValue('browser:run_subagent');
+		vi.mocked(permissionsStore.hasTool).mockReturnValue(true);
+
+		const recorded: Array<{ convId: string | undefined; hasTools: boolean; roles: string[] }> = [];
+
+		let callCount = 0;
+
+		vi.spyOn(ChatService, 'sendMessage').mockImplementation(async (messages, options, convId) => {
+			const opts = options as StreamOptions & { tools?: unknown[] };
+
+			callCount += 1;
+			recorded.push({
+				convId,
+				hasTools: Array.isArray(opts.tools) && opts.tools.length > 0,
+				roles: messages.map((m) => m.role)
+			});
+
+			if (callCount === 1) {
+				// parent invokes run_subagent
+				opts.onToolCallChunk?.(
+					JSON.stringify([
+						{
+							function: {
+								arguments: JSON.stringify({ description: 'Hard task', prompt: 'Analyze deeply' }),
+								name: BuiltInTool.BROWSER_RUN_SUBAGENT
+							},
+							id: 'sub_overflow',
+							type: 'function'
+						}
+					])
+				);
+			} else if (callCount === 2) {
+				// subagent thinking fills context and ends with finish_reason === 'length'
+				opts.onReasoningChunk?.('deep reasoning...');
+				opts.onComplete?.(
+					'',
+					'deep reasoning...',
+					{ cache_n: 0, predicted_n: 900, prompt_n: 99 },
+					undefined,
+					COMPACTION.FINISH_CUT
+				);
+			} else if (callCount === 3) {
+				// summarization call: must have no tools and no conversation id
+				opts.onChunk?.('Summary of deep reasoning.');
+				opts.onComplete?.('Summary of deep reasoning.', undefined, undefined, undefined, 'stop');
+			} else if (callCount === 4) {
+				// retried subagent turn finishes cleanly
+				opts.onChunk?.('Recovered subagent result.');
+				opts.onComplete?.('Recovered subagent result.', undefined, undefined, undefined, 'stop');
+			} else {
+				opts.onChunk?.('Parent got recovered result.');
+				opts.onComplete?.('Parent got recovered result.', undefined, undefined, undefined, 'stop');
+			}
+		});
+
+		try {
+			const { callbacks, named } = recorder();
+
+			expect(
+				await agenticStore.runAgenticFlow({
+					callbacks,
+					conversationId: CONV_ID,
+					messages: USER_MESSAGES,
+					options: { model: 'test-model' }
+				})
+			).toEqual({
+				handled: true
+			});
+
+			// call 2: subagent turn (tools present, no convId)
+			expect(recorded[1]).toEqual({
+				convId: undefined,
+				hasTools: true,
+				roles: ['system', 'user']
+			});
+			// call 3: subagent summarization (NO tools, NO convId)
+			expect(recorded[2]).toEqual({
+				convId: undefined,
+				hasTools: false,
+				roles: ['system', 'user', 'user']
+			});
+			// call 4: retried subagent turn (tools restored, no convId)
+			expect(recorded[3]).toEqual({
+				convId: undefined,
+				hasTools: true,
+				roles: ['system', 'user']
+			});
+
+			const [, toolCallId, resultText] = named('createToolResultMessage')[0];
+
+			expect(toolCallId).toBe('sub_overflow');
+			expect(resultText).toBe('Recovered subagent result.');
+		} finally {
+			settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] = originalAutoCompact;
+			settingsStore.config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT] = originalBudget;
+		}
 	});
 });
 

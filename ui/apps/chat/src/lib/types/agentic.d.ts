@@ -229,6 +229,8 @@ export interface SteeringMessage {
 export interface AgenticSection {
 	type: AgenticSectionType;
 	content: string;
+	compactionError?: string;
+	compactionTokensBefore?: number;
 	toolName?: string;
 	toolArgs?: string;
 	toolResult?: string;

@@ -28,6 +28,7 @@ import {
 	DEFAULT_AGENTIC_CONFIG,
 	IMAGE,
 	NEWLINE,
+	SETTINGS_KEYS,
 	SUBAGENT_SHELL_COMMAND_KEYS
 } from '#lib/constants/index.ts';
 import {
@@ -91,6 +92,7 @@ import {
 	timingsTokens
 } from '#lib/utils/index.ts';
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
+import { runSubagentLoopWithCompaction } from '#lib/utils/subagent-compaction.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
 /** A server error about the context's size, as the harness's overflow error a run recovers from. */
@@ -1043,36 +1045,91 @@ class AgenticStore {
 				})
 		}));
 		const home = cwd ? await toolsStore.resolveServerHome() : null;
+		const subagentOptions: AgenticFlowOptions = effectiveModel
+			? { ...flow.options, model: effectiveModel }
+			: flow.options;
 		// no conversation id: the subagent must not take over the server stream of the conversation
-		const harness = createHarness(this.inferenceClient(flow.options));
-		const events = harness.run(
-			buildSubagentMessages(args.prompt, cwd, home),
-			harnessTools,
-			signal,
-			{
+		const harness = createHarness(this.inferenceClient(subagentOptions));
+
+		publish();
+
+		try {
+			await runSubagentLoopWithCompaction({
+				deps: {
+					collector,
+					cwd,
+					home,
+					publish,
+					settings: () => {
+						const config = settingsStore.config;
+						const compactionPrompt =
+							typeof config.compactionPrompt === 'string' && config.compactionPrompt.trim()
+								? config.compactionPrompt
+								: COMPACTION.DEFAULT_PROMPT;
+
+						return {
+							autoCompact: config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] === true,
+							budgetPercent: Number(config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]),
+							compactionPrompt,
+							contextTotal: effectiveModel
+								? modelsStore.contextSizeOf(effectiveModel)
+								: modelsStore.activeContextSize,
+							maxTokens: Number(config.max_tokens) || 0,
+							preservedSteps: Number(config[SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS])
+						};
+					},
+					summarize: async ({ messages: prefix, onChunk, prompt, signal: sumSignal }) => {
+						let summary = '';
+						let truncated = false;
+
+						await ChatService.sendMessage(
+							[...(prefix as ApiChatMessageData[]), { content: prompt, role: MessageRole.USER }],
+							{
+								...subagentOptions,
+								onChunk: (chunk: string) => {
+									summary += chunk;
+									onChunk(chunk);
+								},
+								onComplete: (
+									_content: string,
+									_reasoning?: string,
+									_timings?: ChatMessageTimings,
+									_toolCalls?: string,
+									finishReason?: string
+								) => {
+									truncated = finishReason === COMPACTION.FINISH_CUT;
+								},
+								stream: true
+							},
+							undefined,
+							sumSignal
+						);
+
+						return { summary, truncated };
+					}
+				},
+				harness,
+				initialMessages: buildSubagentMessages(args.prompt, cwd, home),
 				interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
 				maxTurns: flow.agenticConfig.maxTurns,
+				onBeforeOverflowCompact: () => {
+					collector.discardPendingTurn();
+					publish();
+				},
+				onEvent: (event) => {
+					collector.apply(event, cwd);
+					publish();
+				},
 				onTurnLimit: async () => {
 					const shouldContinue = await this.gates.requestContinue(conversationId, signal, label);
 
 					await new Promise((r) => setTimeout(r, 0));
 
 					return shouldContinue;
-				}
-			}
-		);
-
-		publish();
-
-		try {
-			for await (const event of events) {
-				if (event.type === HarnessEventType.ERROR) throw event.error;
-
-				collector.apply(event, cwd);
-				publish();
-			}
-
-			throwIfAborted(signal);
+				},
+				signal,
+				tools: harnessTools
+			});
 		} catch (error) {
 			if (isAbortError(error) || signal?.aborted) throw error;
 
