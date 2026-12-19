@@ -248,58 +248,88 @@ describe('compactionCut', () => {
 	];
 
 	it('cuts before the preserved steps, never between a call and its result', () => {
-		expect(compactionCut(view, 2)).toBe(4);
-		expect(compactionCut(view, 3)).toBe(2);
-		expect(compactionCut(view, 0)).toBe(view.length);
+		expect(compactionCut(view, 2)).toEqual({ cut: 4, kept: 2 });
+		expect(compactionCut(view, 3)).toEqual({ cut: 2, kept: 3 });
+		expect(compactionCut(view, 0)).toEqual({ cut: view.length, kept: 0 });
 	});
 
-	it('cuts nowhere when no step lies before the preserved ones', () => {
-		expect(compactionCut(view, 4)).toBeNull();
-		expect(compactionCut(view, 5)).toBeNull();
+	it('caps preserved steps so at least one step is summarized', () => {
+		expect(compactionCut(view, 4)).toEqual({ cut: 2, kept: 3 });
+		expect(compactionCut(view, 10)).toEqual({ cut: 2, kept: 3 });
+	});
+
+	it('cuts nowhere when no steps exist', () => {
+		expect(compactionCut([], 2)).toBeNull();
+		expect(
+			compactionCut([makeMessage('s1', MessageRole.SYSTEM, 'be brief', MessageType.SYSTEM)], 2)
+		).toBeNull();
+		expect(compactionCut([makeCompactionNode('c1', 'summary')], 2)).toBeNull();
 	});
 
 	it('leaves the preserved steps as the model reads them once compacted', () => {
-		const cut = compactionCut(view, 2)!;
-		const compacted = sliceAtLastCompaction([...view, makeCompactionNode('c1', 'summary', 2)]);
+		const { cut, kept } = compactionCut(view, 2)!;
+		const compacted = sliceAtLastCompaction([...view, makeCompactionNode('c1', 'summary', kept)]);
 
 		expect(compacted.slice(2)).toEqual(view.slice(cut));
 		expect(compacted.slice(0, 2).map((m) => m.id)).toEqual(['s1', 'c1']);
+
+		const capped = compactionCut(view, 10)!;
+		const compactedCapped = sliceAtLastCompaction([
+			...view,
+			makeCompactionNode('c1', 'summary', capped.kept)
+		]);
+
+		expect(compactedCapped.slice(2)).toEqual(view.slice(capped.cut));
 	});
 });
 
 describe('canCompactMessages', () => {
-	it('rejects a branch with no step before the preserved ones', () => {
-		expect(canCompactMessages([makeMessage('u1', MessageRole.USER, 'hi')], 1)).toBe(false);
+	it('rejects a branch with no steps', () => {
+		expect(canCompactMessages([], 1)).toBe(false);
+		expect(
+			canCompactMessages([makeMessage('s1', MessageRole.SYSTEM, 'be brief', MessageType.SYSTEM)], 1)
+		).toBe(false);
+		expect(canCompactMessages([makeCompactionNode('c1', 'summary')], 1)).toBe(false);
 	});
 
-	it('accepts a branch with a step before the preserved ones', () => {
+	it('accepts any branch with at least one step regardless of the preserved cap', () => {
+		expect(canCompactMessages([makeMessage('u1', MessageRole.USER, 'hi')], 10)).toBe(true);
+
 		const messages = [
 			makeMessage('u1', MessageRole.USER, 'hi'),
 			makeMessage('a1', MessageRole.ASSISTANT, 'hello')
 		];
 
 		expect(canCompactMessages(messages, 1)).toBe(true);
-		expect(canCompactMessages(messages, 2)).toBe(false);
+		expect(canCompactMessages(messages, 2)).toBe(true);
+		expect(canCompactMessages(messages, 10)).toBe(true);
 	});
 
-	it('rejects a branch with nothing new since the last compaction', () => {
-		const messages = [
+	it('accepts a compacted branch that still keeps steps, and rejects one with none left', () => {
+		const withKept = [
 			makeMessage('u1', MessageRole.USER, 'hi'),
 			makeMessage('a1', MessageRole.ASSISTANT, 'hello'),
 			makeCompactionNode('c1', 'summary', 1)
 		];
 
-		expect(canCompactMessages(messages, 1)).toBe(false);
-	});
+		expect(canCompactMessages(withKept, 1)).toBe(true);
 
-	it('accepts a compacted branch once a new step exists past the preserved ones', () => {
-		const messages = [
-			makeCompactionNode('c1', 'summary'),
-			makeMessage('u1', MessageRole.USER, 'next'),
-			makeMessage('a1', MessageRole.ASSISTANT, 'reply')
+		const withNoneKept = [
+			makeMessage('u1', MessageRole.USER, 'hi'),
+			makeMessage('a1', MessageRole.ASSISTANT, 'hello'),
+			makeCompactionNode('c1', 'summary', 0)
 		];
 
-		expect(canCompactMessages(messages, 1)).toBe(true);
+		expect(canCompactMessages(withNoneKept, 1)).toBe(false);
+	});
+
+	it('accepts a compacted branch once a new step exists', () => {
+		const messages = [
+			makeCompactionNode('c1', 'summary'),
+			makeMessage('u1', MessageRole.USER, 'next')
+		];
+
+		expect(canCompactMessages(messages, 10)).toBe(true);
 	});
 
 	it('accepts a branch whose trailing compaction node is empty', () => {
@@ -309,7 +339,7 @@ describe('canCompactMessages', () => {
 			makeCompactionNode('c1', '')
 		];
 
-		expect(canCompactMessages(messages, 1)).toBe(true);
+		expect(canCompactMessages(messages, 10)).toBe(true);
 	});
 });
 

@@ -1926,9 +1926,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		// handed over; the summarization itself reads only what lies before
 		// them, so the summary describes the steps the model will still see.
 		const preserve = this.stepsToKeep(source);
-		const cut = compactionCut(source, preserve);
+		const split = compactionCut(source, preserve);
 
-		if (cut === null) {
+		if (split === null) {
 			await rollback();
 
 			return false;
@@ -1946,7 +1946,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			// message shaping, cut before the preserved steps: the server
 			// reuses the prefix it cached and only the instruction is new.
 			const request = await agenticStore.requestFor(
-				await ChatService.normalizeMessagesForApi(source.slice(0, cut), effectiveModel),
+				await ChatService.normalizeMessagesForApi(source.slice(0, split.cut), effectiveModel),
 				this.toolPolicy()
 			);
 			const configValue = settingsStore.config;
@@ -2008,8 +2008,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 			const stored: Partial<DatabaseMessage> = {
 				content: summary,
-				kept: preserve,
-				toolActivity: toolActivityOf(source.slice(0, cut), {
+				kept: split.kept,
+				toolActivity: toolActivityOf(source.slice(0, split.cut), {
 					cwd: conversationsStore.activeConversation?.cwd,
 					home: await toolsStore.resolveServerHome()
 				})

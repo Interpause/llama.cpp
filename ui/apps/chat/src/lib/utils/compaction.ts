@@ -94,21 +94,29 @@ export function sliceAtLastCompaction(messages: DatabaseMessage[]): DatabaseMess
  * Where a compaction of the list the model reads cuts it: the summary
  * request sends what comes before the cut, the very prefix the model last
  * read, so the server reuses its cache, and the preserved steps after it
- * stay as written. Null when no step lies before the preserved ones.
+ * stay as written. Preserved steps are capped at `preserve` while always
+ * summarizing at least one step. Null when the list holds no steps.
  */
-export function compactionCut(view: DatabaseMessage[], preserve: number): number | null {
+export function compactionCut(
+	view: DatabaseMessage[],
+	preserve: number
+): { cut: number; kept: number } | null {
 	const starts = stepStarts(view);
-	const folded = starts.length - preserve;
 
-	if (folded < 1) return null;
+	if (starts.length === 0) return null;
 
-	return preserve > 0 ? starts[folded] : view.length;
+	const kept = Math.min(Math.max(0, preserve), starts.length - 1);
+	const folded = starts.length - kept;
+
+	return {
+		cut: kept > 0 ? starts[folded] : view.length,
+		kept
+	};
 }
 
 /**
  * A branch is compactable when the list the model reads holds at least one
- * step before the preserved ones: anything less has nothing worth
- * summarizing.
+ * step to summarize.
  */
 export function canCompactMessages(messages: DatabaseMessage[], preserve: number): boolean {
 	return compactionCut(sliceAtLastCompaction(messages), preserve) !== null;

@@ -223,7 +223,7 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: COMPACTION.DEFAULT_PRESERVED_STEPS,
-				help: `Last steps a compaction keeps as written after the summary: a user message, or an assistant message with its tool results. Past ${COMPACTION.RETAINED_CONTEXT_PERCENT}% of the model context, the older ones are summarized too.`,
+				help: `Maximum recent steps a compaction keeps as written after the summary: a user message, or an assistant message with its tool results. Past ${COMPACTION.RETAINED_CONTEXT_PERCENT}% of the model context, the older ones are summarized too.`,
 				isPositiveInteger: true,
 				key: SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS,
 				label: 'Compaction preserved steps',
