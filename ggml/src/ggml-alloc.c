@@ -615,6 +615,27 @@ bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
     return galloc->alloc_gen == galloc->pool->gen;
 }
 
+void ggml_gallocr_release_buffers(ggml_gallocr_t galloc) {
+    if (galloc == NULL || galloc->pool == NULL) {
+        return;
+    }
+
+    struct ggml_gallocr_buf_pool * pool = galloc->pool;
+    for (int i = 0; i < pool->n_buffers; i++) {
+        struct vbuffer * buf = pool->buffers[i];
+        if (buf == NULL) {
+            continue;
+        }
+        ggml_vbuffer_free(buf);
+        for (int j = i; j < pool->n_buffers; j++) {
+            if (pool->buffers[j] == buf) {
+                pool->buffers[j] = NULL;
+            }
+        }
+    }
+    pool->gen++;
+}
+
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc == NULL) {
         return;

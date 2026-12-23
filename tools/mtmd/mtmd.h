@@ -134,6 +134,9 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // load weights into host-staged CUDA VMM buffers (0 MiB startup VRAM) and disable startup warmup
+    bool vmm_swap;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -400,6 +403,15 @@ MTMD_API int32_t mtmd_batch_transfer_output(mtmd_batch * batch,
                                              llama_pos pos,
                                              int32_t offset,
                                              int32_t n_tokens);
+
+// estimate VRAM needed on the mmproj device (weights + max batch compute buffer) without allocating GPU memory
+MTMD_API size_t mtmd_vmm_estimate_batches_vram(mtmd_context * ctx, mtmd_batch * const * batches, size_t n_batches);
+// map host-staged mmproj weights onto the GPU; returns false on OOM (evicting any partial mapping)
+MTMD_API bool   mtmd_vmm_restore(mtmd_context * ctx);
+// release mmproj compute buffers and scratch pool, and unmap mmproj weights back to 0 MiB VRAM
+MTMD_API void   mtmd_vmm_evict(mtmd_context * ctx);
+// return the backend device used by mtmd_context (nullptr if CPU-only)
+MTMD_API ggml_backend_dev_t mtmd_get_device(const mtmd_context * ctx);
 
 
 // Set callback for all future logging events.
