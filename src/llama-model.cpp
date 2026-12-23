@@ -2955,6 +2955,10 @@ ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
 }
 
+void llama_model::sync_dev_layer(int il_dst, int il_src) {
+    pimpl->dev_layer.at(il_dst) = pimpl->dev_layer.at(il_src);
+}
+
 ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
@@ -3324,6 +3328,11 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.loop_adapter_path           =*/ nullptr,
+        /*.loop_passes                 =*/ 0,
+        /*.loop_cd_omega               =*/ -1.0f,
+        /*.loop_cd_ref                 =*/ LLAMA_LOOP_CD_REF_AUTO,
+        /*.loop_cd_think_only          =*/ true,
     };
 
     return result;

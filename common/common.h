@@ -567,6 +567,12 @@ struct common_params {
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
+    std::string       loop_adapter_path  = "";
+    int32_t           loop_passes        = 0;
+    float             loop_cd_omega      = -1.0f;
+    llama_loop_cd_ref loop_cd_ref        = LLAMA_LOOP_CD_REF_AUTO;
+    bool              loop_cd_think_only = true;
+
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO

@@ -329,6 +329,12 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    enum llama_loop_cd_ref {
+        LLAMA_LOOP_CD_REF_AUTO  = 0,
+        LLAMA_LOOP_CD_REF_PREV  = 1,
+        LLAMA_LOOP_CD_REF_FIRST = 2,
+    };
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -366,6 +372,13 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // optional recurrent-depth loop adapter (NULL = disabled)
+        const char * loop_adapter_path;
+        int32_t      loop_passes;       // pass count T (0 = adapter default, 1 = no-op passthrough)
+        float        loop_cd_omega;     // LoopCD-Hidden weight (< 0 = adapter default, 0 = disabled)
+        enum llama_loop_cd_ref loop_cd_ref; // LoopCD reference pass (auto/prev/first)
+        bool         loop_cd_think_only;    // gate LoopCD to <think>...</think> spans (default: true)
     };
 
     struct llama_sampler_seq_config {

@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_loop_adapter;
 
 // available models
 enum llm_type {
@@ -1126,12 +1127,16 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    virtual const llama_loop_adapter * get_loop_adapter() const { return nullptr; }
+
 protected:
     // attention KV cache of the default memory, with SWA when the model uses it
     llama_memory_i * create_memory_attn(const llama_memory_params & params, const llama_cparams & cparams, const memory_layers & layers) const;
 
     // attention and recurrent layers of the trunk of a hybrid model, without the NextN block
     memory_layers get_memory_layers_trunk() const;
+
+    void sync_dev_layer(int il_dst, int il_src);
 
     llama_model_params params;
 

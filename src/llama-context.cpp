@@ -603,6 +603,13 @@ llama_context::llama_context(
                 (!memory || memory->n_layers_in_file() == 0)) {
             throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
         }
+        if (const auto * la = model.get_loop_adapter(); la && la->has_loop_cd()) {
+            loop_think = std::make_unique<llama_loop_think_tracker>(
+                la->tok_think_start, la->tok_think_end, la->cd_think_only);
+            if (memory) {
+                memory->loop_think_tracker = loop_think.get();
+            }
+        }
     }
 
     // init backends
@@ -1087,6 +1094,9 @@ void llama_context::sched_reserve() {
         mctx.reset();
         memory.reset();
         memory.reset(model.create_memory(params_mem, cparams));
+        if (loop_think) {
+            memory->loop_think_tracker = loop_think.get();
+        }
         mctx = memory->init_full();
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory module");
@@ -3512,6 +3522,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.loop_think  =*/ loop_think.get(),
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -5402,6 +5413,9 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
         return;
     }
 
+    if (mem->loop_think_tracker) {
+        mem->loop_think_tracker->on_clear();
+    }
     mem->clear(data);
 }
 
@@ -5414,7 +5428,11 @@ bool llama_memory_seq_rm(
         return true;
     }
 
-    return mem->seq_rm(seq_id, p0, p1);
+    const bool ok = mem->seq_rm(seq_id, p0, p1);
+    if (ok && mem->loop_think_tracker) {
+        mem->loop_think_tracker->on_seq_rm(seq_id, p0, p1);
+    }
+    return ok;
 }
 
 void llama_memory_seq_cp(
@@ -5428,6 +5446,9 @@ void llama_memory_seq_cp(
     }
 
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (mem->loop_think_tracker) {
+        mem->loop_think_tracker->on_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 void llama_memory_seq_keep(
@@ -5438,6 +5459,9 @@ void llama_memory_seq_keep(
     }
 
     mem->seq_keep(seq_id);
+    if (mem->loop_think_tracker) {
+        mem->loop_think_tracker->on_seq_keep(seq_id);
+    }
 }
 
 void llama_memory_seq_add(
@@ -5451,6 +5475,9 @@ void llama_memory_seq_add(
     }
 
     mem->seq_add(seq_id, p0, p1, delta);
+    if (mem->loop_think_tracker) {
+        mem->loop_think_tracker->on_seq_add(seq_id, p0, p1, delta);
+    }
 }
 
 void llama_memory_seq_div(
@@ -5464,6 +5491,9 @@ void llama_memory_seq_div(
     }
 
     mem->seq_div(seq_id, p0, p1, d);
+    if (mem->loop_think_tracker) {
+        mem->loop_think_tracker->on_seq_div(seq_id, p0, p1, d);
+    }
 }
 
 llama_pos llama_memory_seq_pos_min(

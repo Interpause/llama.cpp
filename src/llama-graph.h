@@ -25,6 +25,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_loop_think_tracker;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -909,6 +910,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    llama_loop_think_tracker * loop_think = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

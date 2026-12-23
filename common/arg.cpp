@@ -3076,6 +3076,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
     add_opt(common_arg(
+        {"--loop-adapter"}, "FNAME",
+        "path to recurrent-depth loop adapter GGUF (e.g. Looped-Qwen3.8)",
+        [](common_params & params, const std::string & value) {
+            params.loop_adapter_path = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-passes"}, "N",
+        "number of recurrent core passes T for --loop-adapter (0 = adapter default, 1 = passthrough)",
+        [](common_params & params, int value) {
+            params.loop_passes = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-cd-omega"}, "FLOAT",
+        "LoopCD-Hidden extrapolation weight (< 0 = adapter default, 0 = disabled)",
+        [](common_params & params, const std::string & value) {
+            params.loop_cd_omega = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-cd-ref"}, "{auto,prev,first}",
+        "LoopCD-Hidden reference pass (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.loop_cd_ref = LLAMA_LOOP_CD_REF_AUTO;
+            } else if (value == "prev") {
+                params.loop_cd_ref = LLAMA_LOOP_CD_REF_PREV;
+            } else if (value == "first") {
+                params.loop_cd_ref = LLAMA_LOOP_CD_REF_FIRST;
+            } else {
+                throw std::invalid_argument("invalid --loop-cd-ref value (expected auto, prev, or first)");
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-cd-think-only"},
+        {"--no-loop-cd-think-only"},
+        string_format("apply LoopCD-Hidden only inside <think>...</think> spans (default: %s)", params.loop_cd_think_only ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.loop_cd_think_only = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--lora-scaled"}, "FNAME:SCALE,...",
         "path to LoRA adapter with user defined scaling (format: FNAME:SCALE,...)\n"
         "note: use comma-separated values",
