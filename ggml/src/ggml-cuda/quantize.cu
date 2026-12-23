@@ -159,7 +159,7 @@ static __device__ __forceinline__ void nvfp4_native_scale_error(
 #endif // CUDART_VERSION >= 12080
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
-template <typename src_t>
+template <typename src_t, ggml_cuda_q8_1_layout layout>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const src_t * x_ptr, void * vy_ptr,
@@ -200,6 +200,36 @@ static __global__ void quantize_q8_1(
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
     const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+
+    if constexpr (layout == GGML_CUDA_Q8_1_PT) {
+        const int64_t row_cont = (i3*ne2.z + i2) * ne1 + i1;
+        char * ycol = (char *) vy + row_cont * (ne0 * 9 / 8);
+        const int64_t nblk = ne0 / QK_PTQ1_0;
+        const int64_t kb   = i0 / QK_PTQ1_0;
+        const int     e    = i0 % QK_PTQ1_0;
+        ycol[((e / 16)*nblk + kb) * 16 + (e % 16)] = q;
+
+        if (iqs > 0) {
+            return;
+        }
+
+        half2 * ds = (half2 *) (ycol + 8*nblk*16) + kb*4 + e / QK8_1;
+        *ds = make_half2(__float2half(d), __short_as_half((short) sum));
+        return;
+    }
+    if constexpr (layout == GGML_CUDA_Q8_1_SOA_ISUM) {
+        int32_t *     yw       = (int32_t *) vy;
+        const int64_t col      = i_cont / ne0;
+        const int64_t col_base = col * (ne0 / QK8_1) * (int64_t) (sizeof(block_q8_1) / 4);
+        const int     ib_col   = (int) (i0 / QK8_1);
+        ((int8_t *) (yw + col_base + ggml_cuda_ptq1_q8_word(ib_col, iqs / 4)))[iqs % 4] = q;
+        if (iqs > 0) {
+            return;
+        }
+        const half2 ds = make_half2(__float2half(d), __short_as_half((short) sum));
+        yw[col_base + ggml_cuda_ptq1_q8_word(ib_col, 8)] = *reinterpret_cast<const int32_t *>(&ds);
+        return;
+    }
 
     y[ib].qs[iqs] = q;
 
@@ -700,7 +730,7 @@ static void quantize_launch_typed(const void * x, const ggml_type type_src1, con
 
 template <typename src_t>
 static void quantize_row_q8_1_cuda(
-        const src_t * x, void * vy,
+        const src_t * x, void * vy, const ggml_cuda_q8_1_layout layout,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     GGML_ASSERT(ne0 % QK8_1 == 0);
@@ -711,15 +741,27 @@ static void quantize_row_q8_1_cuda(
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    ggml_cuda_kernel_launch(quantize_q8_1<src_t>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    switch (layout) {
+        case GGML_CUDA_Q8_1_PT:
+            GGML_ASSERT(ne0 % QK_PTQ1_0 == 0);
+            ggml_cuda_kernel_launch(quantize_q8_1<src_t, GGML_CUDA_Q8_1_PT>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            break;
+        case GGML_CUDA_Q8_1_SOA_ISUM:
+            GGML_ASSERT(ne0 % GGML_CUDA_PTQ1_K_PAD == 0);
+            ggml_cuda_kernel_launch(quantize_q8_1<src_t, GGML_CUDA_Q8_1_SOA_ISUM>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            break;
+        default:
+            ggml_cuda_kernel_launch(quantize_q8_1<src_t, GGML_CUDA_Q8_1_AOS>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            break;
+    }
 }
 
 void quantize_row_q8_1_cuda(
-        const void * x, const ggml_type type_src1, void * vy,
+        const void * x, const ggml_type type_src1, void * vy, const ggml_cuda_q8_1_layout layout,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
-        quantize_row_q8_1_cuda(x_t, vy, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
+        quantize_row_q8_1_cuda(x_t, vy, layout, ne00, s01, s02, s03, ne0, ne1, ne2, ne3, stream);
     });
 }
 

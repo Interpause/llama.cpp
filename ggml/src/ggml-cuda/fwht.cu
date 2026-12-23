@@ -185,32 +185,39 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
 
     // wide blocks: one row per thread block
     {
-        constexpr int nt = GGML_CUDA_FWHT_BLOCK_NT;
-
-        dim3 grid_dims_w(rows, 1, 1);
-        dim3 block_dims_w(nt, 1, 1);
-        const ggml_cuda_kernel_launch_params launch_params_w =
-            ggml_cuda_kernel_launch_params(grid_dims_w, block_dims_w, 0, stream);
+        const int nt = ggml_cuda_fwht_block_threads(n, rows);
+#define FWHT_BLOCK_LAUNCH(NN, NTT) { \
+            dim3 grid_dims_w(rows, 1, 1); \
+            dim3 block_dims_w(NTT, 1, 1); \
+            const ggml_cuda_kernel_launch_params launch_params_w = \
+                ggml_cuda_kernel_launch_params(grid_dims_w, block_dims_w, 0, stream); \
+            ggml_cuda_kernel_launch(fwht_cuda_block<NN, NTT, T>, launch_params_w, src_d, dst_d, rows, scale); \
+            return true; \
+        }
+#define FWHT_BLOCK_CASE(NN) \
+        case NN: { \
+            if constexpr (NN >= 1024) { \
+                if (nt == 1024) FWHT_BLOCK_LAUNCH(NN, 1024) \
+            } \
+            if constexpr (NN >= 512) { \
+                if (nt == 512) FWHT_BLOCK_LAUNCH(NN, 512) \
+            } \
+            FWHT_BLOCK_LAUNCH(NN, GGML_CUDA_FWHT_BLOCK_NT) \
+        }
 
         switch (n) {
-            case 1024:
-                ggml_cuda_kernel_launch(fwht_cuda_block<1024, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
-                return true;
-            case 2048:
-                ggml_cuda_kernel_launch(fwht_cuda_block<2048, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
-                return true;
-            case 4096:
-                ggml_cuda_kernel_launch(fwht_cuda_block<4096, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
-                return true;
+            FWHT_BLOCK_CASE(1024)
+            FWHT_BLOCK_CASE(2048)
+            FWHT_BLOCK_CASE(4096)
 #if !defined(GGML_USE_MUSA)
             // 32 KB of shared memory, above the MUSA limit; falls back there
-            case 8192:
-                ggml_cuda_kernel_launch(fwht_cuda_block<8192, nt, T>, launch_params_w, src_d, dst_d, rows, scale);
-                return true;
+            FWHT_BLOCK_CASE(8192)
 #endif // !defined(GGML_USE_MUSA)
             default:
                 return false;
         }
+#undef FWHT_BLOCK_CASE
+#undef FWHT_BLOCK_LAUNCH
     }
 }
 

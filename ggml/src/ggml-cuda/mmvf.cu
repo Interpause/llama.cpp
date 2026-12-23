@@ -1080,6 +1080,10 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
                 if (ampere_mma_available(cc)) {
+                    // Thin F32 matrices (e.g. GDN alpha/beta, low-rank projections) run faster on mmvf up to 8 cols.
+                    if (src0_ne[1] <= 512 && ne11 <= MMVF_MAX_BATCH_SIZE) {
+                        return true;
+                    }
                     return ne11 <= 3;
                 }
                 if (cc >= GGML_CUDA_CC_TURING) {

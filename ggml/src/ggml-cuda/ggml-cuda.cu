@@ -34,6 +34,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/l2-hint.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -2509,6 +2510,35 @@ static bool ggml_cuda_graph_debug_enabled() {
     return enabled;
 }
 
+static ggml_cuda_l2_hint_t ggml_cuda_l2_hint_for_node(const ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_l2_hint_t hint;
+    const ggml_tensor * cur = cgraph->nodes[i];
+    if (cur->op != GGML_OP_MUL_MAT || cur->src[0]->type != GGML_TYPE_PTQ1_0) {
+        return hint;
+    }
+    const int last = std::min(i + 64, cgraph->n_nodes - 1);
+    for (int j = i + 1; j <= last; j++) {
+        const ggml_tensor * nj = cgraph->nodes[j];
+        if (nj->op != GGML_OP_MUL_MAT || nj->src[0]->type != GGML_TYPE_PTQ1_0 || nj->src[0]->data == cur->src[0]->data) {
+            continue;
+        }
+        bool partner = false;
+        if (nj->src[1] == cur->src[1]) {
+            for (int k = i + 1; k <= std::min(j + 8, cgraph->n_nodes - 1) && !partner; k++) {
+                const ggml_tensor * g = cgraph->nodes[k];
+                partner = g->op == GGML_OP_GLU && ((g->src[0] == cur && g->src[1] == nj) || (g->src[0] == nj && g->src[1] == cur));
+            }
+        }
+        if (partner) {
+            continue;
+        }
+        hint.ptr   = (const char *) nj->src[0]->data;
+        hint.bytes = ggml_nbytes(nj->src[0]);
+        break;
+    }
+    return hint;
+}
+
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
@@ -2843,6 +2873,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 prev_i = i;
+                g_ggml_cuda_l2_hint = ggml_cuda_l2_hint_for_node(cgraph, i);
 
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
@@ -2900,6 +2931,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+            g_ggml_cuda_l2_hint = {};
         }
 
 #ifdef USE_CUDA_GRAPH
