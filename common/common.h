@@ -648,6 +648,8 @@ struct common_params {
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
+    bool mmproj_vram_swap = false;              // dynamically swap mmproj and LLM weights in CUDA VMM
+    int32_t mmproj_vram_swap_margin = 256;      // safety margin in MiB for mmproj VRAM swap
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;

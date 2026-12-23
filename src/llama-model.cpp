@@ -2140,6 +2140,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                struct vmm_alloc_mode_guard {
+                    using fn_t = void (*)(int);
+                    fn_t fn = nullptr;
+                    vmm_alloc_mode_guard(bool enabled, ggml_backend_buffer_type_t buft, int mode) {
+                        if (!enabled || ggml_backend_buft_is_host(buft)) {
+                            return;
+                        }
+                        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                        if (reg) {
+                            fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_set_alloc_mode");
+                            if (fn) {
+                                fn(mode);
+                            }
+                        }
+                    }
+                    ~vmm_alloc_mode_guard() {
+                        if (fn) {
+                            fn(0);
+                        }
+                    }
+                };
+                vmm_alloc_mode_guard vmm_guard(params.vmm_swappable, buft, 1);
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
             }
             if (buf == nullptr) {
@@ -3324,6 +3347,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.vmm_swappable               =*/ false,
     };
 
     return result;
@@ -4031,4 +4055,96 @@ std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, co
     }
 
     return res;
+}
+
+size_t llama_model::vmm_evict(ggml_backend_dev_t dev, size_t bytes_to_free) {
+    if (bytes_to_free == 0 || !pimpl) {
+        return 0;
+    }
+    size_t total = 0;
+    // iterate from the tail so the last weight buffers are evicted first
+    for (auto it = pimpl->ctxs_bufs.rbegin(); it != pimpl->ctxs_bufs.rend() && total < bytes_to_free; ++it) {
+        auto & bufs = it->second;
+        for (auto bit = bufs.rbegin(); bit != bufs.rend() && total < bytes_to_free; ++bit) {
+            ggml_backend_buffer_t buf = bit->get();
+            if (!buf) {
+                continue;
+            }
+            ggml_backend_dev_t bdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+            if (dev != nullptr && bdev != dev) {
+                continue;
+            }
+            ggml_backend_reg_t reg = bdev ? ggml_backend_dev_backend_reg(bdev) : nullptr;
+            if (!reg) {
+                continue;
+            }
+            auto fn = (size_t (*)(ggml_backend_buffer_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_evict");
+            if (fn) {
+                total += fn(buf, bytes_to_free - total);
+            }
+        }
+    }
+    return total;
+}
+
+bool llama_model::vmm_restore() {
+    if (!pimpl) {
+        return true;
+    }
+    bool ok = true;
+    for (auto & [_, bufs] : pimpl->ctxs_bufs) {
+        for (auto & bptr : bufs) {
+            ggml_backend_buffer_t buf = bptr.get();
+            if (!buf) {
+                continue;
+            }
+            ggml_backend_dev_t bdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+            ggml_backend_reg_t reg = bdev ? ggml_backend_dev_backend_reg(bdev) : nullptr;
+            if (!reg) {
+                continue;
+            }
+            auto fn = (bool (*)(ggml_backend_buffer_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_restore");
+            if (fn && !fn(buf)) {
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+size_t llama_model::vmm_evicted_bytes() const {
+    if (!pimpl) {
+        return 0;
+    }
+    size_t total = 0;
+    for (const auto & [_, bufs] : pimpl->ctxs_bufs) {
+        for (const auto & bptr : bufs) {
+            ggml_backend_buffer_t buf = bptr.get();
+            if (!buf) {
+                continue;
+            }
+            ggml_backend_dev_t bdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+            ggml_backend_reg_t reg = bdev ? ggml_backend_dev_backend_reg(bdev) : nullptr;
+            if (!reg) {
+                continue;
+            }
+            auto fn = (size_t (*)(ggml_backend_buffer_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_evicted_bytes");
+            if (fn) {
+                total += fn(buf);
+            }
+        }
+    }
+    return total;
+}
+
+size_t llama_model_vmm_evict(struct llama_model * model, ggml_backend_dev_t dev, size_t bytes_to_free) {
+    return model ? model->vmm_evict(dev, bytes_to_free) : 0;
+}
+
+bool llama_model_vmm_restore(struct llama_model * model) {
+    return model ? model->vmm_restore() : true;
+}
+
+size_t llama_model_vmm_evicted_bytes(const struct llama_model * model) {
+    return model ? model->vmm_evicted_bytes() : 0;
 }

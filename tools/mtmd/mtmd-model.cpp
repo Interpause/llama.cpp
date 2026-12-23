@@ -1584,7 +1584,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool vmm_swap = false) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4739,7 +4739,38 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            {
+                struct vmm_alloc_mode_guard {
+                    using fn_t = void (*)(int);
+                    fn_t fn = nullptr;
+                    vmm_alloc_mode_guard(bool enabled, ggml_backend_buffer_type_t buft, int mode) {
+                        if (!enabled) {
+                            return;
+                        }
+                        if (ggml_backend_buft_is_host(buft)) {
+                            throw std::runtime_error("mmproj vmm_swap requires a CUDA device with VMM support");
+                        }
+                        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                        auto fn_supported = reg ? (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_is_supported") : nullptr;
+                        fn = reg ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_set_alloc_mode") : nullptr;
+                        if (!fn || !fn_supported || !fn_supported(dev)) {
+                            throw std::runtime_error("mmproj vmm_swap requires a CUDA device with VMM support");
+                        }
+                        fn(mode);
+                    }
+                    ~vmm_alloc_mode_guard() {
+                        if (fn) {
+                            fn(0);
+                        }
+                    }
+                };
+                vmm_alloc_mode_guard vmm_guard(vmm_swap && !no_alloc, buft, 2);
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+                if (!model.buf) {
+                    throw std::runtime_error(mtmd_format("%s: failed to allocate %s buffer for mmproj\n", __func__, ggml_backend_buft_name(buft)));
+                }
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
@@ -4946,7 +4977,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.vmm_swap);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));

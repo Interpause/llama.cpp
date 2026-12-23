@@ -146,11 +146,12 @@ static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
 ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> & build) {
     ggml_cgraph * gf = build();
     const uint64_t sig = mtmd_graph_signature(gf);
-    if (sig != last_graph_sig) {
+    if (!last_graph_sig_valid || sig != last_graph_sig) {
         if (!ggml_backend_sched_reserve(sched.get(), gf)) {
             return nullptr;
         }
         last_graph_sig = sig;
+        last_graph_sig_valid = true;
         gf = build();
     }
     return ggml_backend_sched_alloc_graph(sched.get(), gf) ? gf : nullptr;
@@ -197,7 +198,8 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         model(model),
         backends(backends),
         max_nodes(model.max_nodes),
-        flash_attn_type(params.flash_attn_type) {
+        flash_attn_type(params.flash_attn_type),
+        vmm_swap(params.vmm_swap) {
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
     }
@@ -329,6 +331,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 void mtmd_subcontext::reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params) {
     ggml_backend_sched_reserve(backends.sched.get(), mtmd_get_graph_builder(this, imgs, &params)->build());
     backends.last_graph_sig = 0;
+    backends.last_graph_sig_valid = false;
 }
 
 void mtmd_subcontext::warmup_steps() {
@@ -633,6 +636,63 @@ void mtmd_subcontext::warmup_steps() {
     }
 }
 
+const mtmd_image_f32_batch * mtmd_subcontext::cap_audio_batch(const mtmd_image_f32_batch & batch, mtmd_image_f32_batch & capped) const {
+    int64_t max_frames = 0;
+    if (model.proj_type == PROJECTOR_TYPE_LFM3A) {
+        max_frames = mtmd_graph_lfm3a::max_frames;
+    } else if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
+        max_frames = mtmd_graph_fish_rt_a::max_frames;
+    }
+    if (max_frames > 0 && !batch.entries.empty() && batch.entries[0].nx() > max_frames) {
+        mtmd_image_f32 piece;
+        piece.set_size({(int) max_frames, batch.entries[0].ny()}, false, false);
+        capped.is_audio = true;
+        capped.entries.push_back(std::move(piece));
+        return &capped;
+    }
+    return &batch;
+}
+
+void mtmd_subcontext::resolve_flash_attn(const mtmd_image_f32_batch & batch) {
+    // resolve AUTO flash attn via op support check so nothing is allocated on GPU
+    if (flash_attn_type != MTMD_FLASH_ATTN_TYPE_AUTO) {
+        return;
+    }
+    flash_attn_type = MTMD_FLASH_ATTN_TYPE_ENABLED;
+    ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && !ggml_backend_supports_op(backends.backend, node)) {
+            flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
+            break;
+        }
+    }
+}
+
+size_t mtmd_subcontext::estimate_batch_vram(const mtmd_image_f32_batch & batch) {
+    if (batch.entries.empty()) {
+        return 0;
+    }
+
+    mtmd_image_f32_batch capped;
+    const mtmd_image_f32_batch * measure_batch = cap_audio_batch(batch, capped);
+    resolve_flash_attn(*measure_batch);
+
+    ggml_cgraph * gf = mtmd_get_graph_builder(this, *measure_batch)->build();
+    std::vector<size_t> sizes(backends.ptrs.size(), 0);
+    ggml_backend_sched_reserve_size(backends.sched.get(), gf, sizes.data());
+    ggml_backend_sched_reset(backends.sched.get());
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends.backend);
+    size_t dev_bytes = 0;
+    for (size_t i = 0; i < backends.ptrs.size(); i++) {
+        if (ggml_backend_get_device(backends.ptrs[i]) == dev) {
+            dev_bytes += sizes[i];
+        }
+    }
+    return dev_bytes;
+}
+
 mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
     ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
     if (model.modality != MTMD_MODALITY_GEN_AUDIO && backends.backend != backends.backend_cpu && !backends.output_buf) {
@@ -643,6 +703,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     }
     ggml_backend_sched_reserve(backends.sched.get(), gf);
     backends.last_graph_sig = 0;
+    backends.last_graph_sig_valid = false;
 
     const int n_splits = ggml_backend_sched_get_n_splits(backends.sched.get());
     const int n_nodes  = ggml_graph_n_nodes(gf);
@@ -1225,8 +1286,17 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     // if buffers are not allocated, we need to do a warmup run to allocate them
     if (!is_allocated) {
-        warmup(*params->imgs);
-        backends.reserve_output();
+        if (vmm_swap) {
+            mtmd_image_f32_batch capped;
+            const mtmd_image_f32_batch * measure_batch = cap_audio_batch(*params->imgs, capped);
+            resolve_flash_attn(*measure_batch);
+            LOG_INF("%s: flash attention is %s\n", __func__,
+                (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) ? "enabled" : "disabled");
+            is_allocated = true;
+        } else {
+            warmup(*params->imgs);
+            backends.reserve_output();
+        }
     }
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO && !params->kokoro) {

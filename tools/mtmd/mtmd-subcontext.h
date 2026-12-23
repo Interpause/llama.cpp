@@ -29,6 +29,7 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+    bool vmm_swap = false;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -59,6 +60,7 @@ struct mtmd_backends {
 
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
+    bool last_graph_sig_valid = false;
 
     // build a graph and allocate it in the buffers reserved by the warmup
     // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
@@ -226,6 +228,7 @@ struct mtmd_subcontext {
     int max_nodes = 8192;
     mtmd_flash_attn_type flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
     bool is_allocated = false;
+    bool vmm_swap = false;
 
     bool debug_output_embeddings = false;
 
@@ -238,6 +241,12 @@ struct mtmd_subcontext {
 
     // reserve the compute buffers for the given batch
     void warmup(const mtmd_image_f32_batch & batch);
+
+    // dry-run compute buffer size on the accelerator device without allocating GPU memory
+    size_t estimate_batch_vram(const mtmd_image_f32_batch & batch);
+
+    const mtmd_image_f32_batch * cap_audio_batch(const mtmd_image_f32_batch & batch, mtmd_image_f32_batch & capped) const;
+    void resolve_flash_attn(const mtmd_image_f32_batch & batch);
 
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);

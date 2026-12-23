@@ -2740,6 +2740,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_BATCH_MAX_TOKENS"));
     add_opt(common_arg(
+        {"--mmproj-vram-swap"},
+        string_format("dynamically swap mmproj and LLM weights using CUDA VMM to keep 0 MiB mmproj VRAM idle (default: %s)", params.mmproj_vram_swap ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.mmproj_vram_swap = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_VRAM_SWAP"));
+    add_opt(common_arg(
+        {"--mmproj-vram-swap-margin"}, "MIB",
+        string_format("VRAM safety margin in MiB when swapping mmproj in (default: %d)", params.mmproj_vram_swap_margin),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--mmproj-vram-swap-margin must be >= 0");
+            }
+            params.mmproj_vram_swap_margin = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_VRAM_SWAP_MARGIN"));
+    add_opt(common_arg(
         {"--video-fps"}, "N",
         string_format("target video frame rate (default: %.1f)", params.video_fps),
         [](common_params & params, const std::string & value) {

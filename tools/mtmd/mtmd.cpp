@@ -620,6 +620,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* vmm_swap          */ false,
     };
     return params;
 }
@@ -905,6 +906,7 @@ struct mtmd_context {
 
     // batching
     int32_t batch_max_tokens;
+    bool vmm_swap = false;
 
     // TODO @ngxson : add timings
 
@@ -918,7 +920,8 @@ struct mtmd_context {
         n_embd_text     (text_model ? llama_model_n_embd_inp(text_model) : -1),
         vocab           (text_model ? llama_model_get_vocab(text_model) : nullptr),
         text_model      (text_model),
-        batch_max_tokens(ctx_params.batch_max_tokens)
+        batch_max_tokens(ctx_params.batch_max_tokens),
+        vmm_swap        (ctx_params.vmm_swap && !no_alloc)
     {
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
@@ -953,6 +956,7 @@ struct mtmd_context {
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
+        model_params.vmm_swap                    = vmm_swap;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
@@ -960,6 +964,10 @@ struct mtmd_context {
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
         models = mtmd_model_load(mmproj_fname, model_params, buft);
+
+        if (vmm_swap && models.gen_a) {
+            throw std::runtime_error("mmproj vmm_swap does not support audio generation models");
+        }
 
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
@@ -978,9 +986,11 @@ struct mtmd_context {
                                                    ctx_params.cb_eval, ctx_params.cb_eval_user_data);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
+        const bool do_warmup = ctx_params.warmup && !vmm_swap;
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
-            /* warmup            */ ctx_params.warmup,
+            /* warmup            */ do_warmup,
+            /* vmm_swap          */ vmm_swap,
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -1053,9 +1063,9 @@ struct mtmd_context {
             init_vision();
         }
         if (ctx_a) {
-            init_audio(ctx_params.warmup);
+            init_audio(do_warmup);
         }
-        if (backends->backend != backends->backend_cpu) {
+        if (!vmm_swap && backends->backend != backends->backend_cpu) {
             if (batch_max_tokens > 0 && ((ctx_v && ctx_v->support_batch) || (ctx_a && ctx_a->support_batch))) {
                 const size_t row_size = sizeof(float) * (size_t) n_embd_mmproj;
                 if (row_size > SIZE_MAX / (size_t) batch_max_tokens) {
@@ -1063,7 +1073,7 @@ struct mtmd_context {
                 }
                 backends->output_size = std::max(backends->output_size, row_size * batch_max_tokens);
             }
-            if (ctx_params.warmup && !no_alloc) {
+            if (do_warmup && !no_alloc) {
                 backends->reserve_output();
             }
         }
@@ -2981,20 +2991,39 @@ int32_t mtmd_batch_transfer_output(mtmd_batch * batch, const mtmd_input_chunk * 
     }
 
     auto & output = batch->output;
-    ggml_context_ptr meta;
-    auto * src = output.tensor;
-    if (!src) {
+    int32_t first = -1;
+    if (batch->ctx->vmm_swap) {
         const size_t width = batch->ctx->n_embd_out();
         if (output.host.size() != width*batch->n_tokens()) {
             return -1;
         }
-        meta.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
-        src = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, width, batch->n_tokens());
-        src->data = output.host.data();
-    }
-    const int32_t first = llama_batch_ext_add_embd_tensor(dst, seq_id, src, start + offset, n_tokens);
-    if (first < 0) {
-        return first;
+        // keep host rows so vmm_swap never allocates a device embd_buf while LLM compute buffers are released
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const llama_embd row = { output.host.data() + (size_t) (start + offset + i)*width, 1, width };
+            const int32_t idx = llama_batch_ext_add_embd(dst, seq_id, row);
+            if (idx < 0) {
+                return idx;
+            }
+            if (i == 0) {
+                first = idx;
+            }
+        }
+    } else {
+        ggml_context_ptr meta;
+        auto * src = output.tensor;
+        if (!src) {
+            const size_t width = batch->ctx->n_embd_out();
+            if (output.host.size() != width*batch->n_tokens()) {
+                return -1;
+            }
+            meta.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+            src = ggml_new_tensor_2d(meta.get(), GGML_TYPE_F32, width, batch->n_tokens());
+            src->data = output.host.data();
+        }
+        first = llama_batch_ext_add_embd_tensor(dst, seq_id, src, start + offset, n_tokens);
+        if (first < 0) {
+            return first;
+        }
     }
     const bool mrope = mtmd_decode_use_mrope(batch->ctx);
     for (int32_t i = 0; i < n_tokens; ++i) {
@@ -5044,6 +5073,160 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * 
     float * data = batch->output.data();
     const size_t width = batch->ctx->n_embd_out();
     return (offset + mtmd_input_chunk_get_n_tokens(chunk))*width <= batch->output.host.size() ? data + offset*width : nullptr;
+}
+
+ggml_backend_dev_t mtmd_get_device(const mtmd_context * ctx) {
+    if (!ctx || !ctx->backends || !ctx->backends->backend) {
+        return nullptr;
+    }
+    return ggml_backend_get_device(ctx->backends->backend);
+}
+
+static size_t mtmd_vmm_weights_bytes(const mtmd_context * ctx, ggml_backend_dev_t dev) {
+    size_t weights = 0;
+    for (const auto * m : { ctx->models.v.get(), ctx->models.a.get() }) {
+        if (!m) {
+            continue;
+        }
+        auto it = m->mem_weights.find(dev);
+        if (it != m->mem_weights.end()) {
+            weights += it->second;
+        }
+    }
+    return weights;
+}
+
+size_t mtmd_vmm_estimate_batches_vram(mtmd_context * ctx, mtmd_batch * const * batches, size_t n_batches) {
+    if (!ctx || !ctx->backends || !ctx->backends->backend) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    ggml_backend_dev_t dev = ggml_backend_get_device(ctx->backends->backend);
+    const size_t weights = mtmd_vmm_weights_bytes(ctx, dev);
+    size_t max_compute = 0;
+
+    for (size_t bi = 0; bi < n_batches; bi++) {
+        const mtmd_batch * batch = batches[bi];
+        if (!batch || batch->entries.empty()) {
+            continue;
+        }
+        const auto * first = batch->entries[0];
+        if (first->tokens_image && ctx->ctx_v) {
+            if (first->tokens_image->pos == MTMD_POS_TYPE_CANVAS) {
+                for (const auto * chunk : batch->entries) {
+                    if (!chunk->tokens_image) {
+                        continue;
+                    }
+                    for (const auto & entry : chunk->tokens_image->batch_f32.entries) {
+                        mtmd_image_f32_batch one;
+                        one.entries.push_back(entry);
+                        max_compute = std::max(max_compute, ctx->ctx_v->estimate_batch_vram(one));
+                    }
+                }
+            } else {
+                mtmd_image_f32_batch combined;
+                combined.is_video = first->tokens_image->batch_f32.is_video;
+                combined.is_audio = first->tokens_image->batch_f32.is_audio;
+                for (const auto * chunk : batch->entries) {
+                    if (!chunk->tokens_image) {
+                        continue;
+                    }
+                    for (const auto & entry : chunk->tokens_image->batch_f32.entries) {
+                        combined.entries.push_back(entry);
+                    }
+                }
+                max_compute = std::max(max_compute, ctx->ctx_v->estimate_batch_vram(combined));
+            }
+        } else if (first->tokens_audio && ctx->ctx_a) {
+            mtmd_image_f32_batch combined;
+            combined.is_audio = true;
+            for (const auto * chunk : batch->entries) {
+                if (!chunk->tokens_audio) {
+                    continue;
+                }
+                const auto & at = *chunk->tokens_audio;
+                const auto & src_batch = (at.track && at.track->embd.empty()) ? at.track->batch_f32 : at.batch_f32;
+                for (const auto & entry : src_batch.entries) {
+                    combined.entries.push_back(entry);
+                }
+            }
+            max_compute = std::max(max_compute, ctx->ctx_a->estimate_batch_vram(combined));
+        }
+    }
+
+    return weights + max_compute;
+}
+
+static void mtmd_vmm_evict_unlocked(mtmd_context * ctx) {
+    if (!ctx || !ctx->vmm_swap || !ctx->backends) {
+        return;
+    }
+    if (ctx->backends->backend) {
+        ggml_backend_synchronize(ctx->backends->backend);
+    }
+    if (ctx->backends->sched) {
+        ggml_backend_sched_release_buffers(ctx->backends->sched.get());
+    }
+    ctx->backends->last_graph_sig = 0;
+    ctx->backends->last_graph_sig_valid = false;
+
+    if (ctx->backends->backend) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(ctx->backends->backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg) {
+            if (auto fn_pool = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_release")) {
+                fn_pool(ctx->backends->backend);
+            }
+            if (auto fn_graphs = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_invalidate_graphs")) {
+                fn_graphs(ctx->backends->backend);
+            }
+        }
+    }
+
+    for (const auto * m : { ctx->models.v.get(), ctx->models.a.get() }) {
+        if (!m || !m->buf) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(m->buf.get()));
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg) {
+            if (auto fn_evict = (size_t (*)(ggml_backend_buffer_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_evict")) {
+                fn_evict(m->buf.get(), SIZE_MAX);
+            }
+        }
+    }
+}
+
+void mtmd_vmm_evict(mtmd_context * ctx) {
+    if (!ctx || !ctx->vmm_swap) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    mtmd_vmm_evict_unlocked(ctx);
+}
+
+bool mtmd_vmm_restore(mtmd_context * ctx) {
+    if (!ctx || !ctx->vmm_swap) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    for (const auto * m : { ctx->models.v.get(), ctx->models.a.get() }) {
+        if (!m || !m->buf) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(m->buf.get()));
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (!reg) {
+            mtmd_vmm_evict_unlocked(ctx);
+            return false;
+        }
+        auto fn_restore = (bool (*)(ggml_backend_buffer_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_restore");
+        if (!fn_restore || !fn_restore(m->buf.get())) {
+            mtmd_vmm_evict_unlocked(ctx);
+            return false;
+        }
+    }
+    return true;
 }
 
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
