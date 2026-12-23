@@ -255,8 +255,20 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
 
     if (arch == LLM_ARCH_GLM_LOOP) {
+        ggml_type type_k_swa = params.type_k_swa;
+        ggml_type type_v_swa = params.type_v_swa;
+
+        // the second pass concatenates the indexed base cache and the SWA window cache directly
+        if (type_k_swa != params.type_k || type_v_swa != params.type_v) {
+            LLAMA_LOG_WARN("%s: ignoring the SWA cache type (%s/%s), using (%s/%s)\n", __func__,
+                    ggml_type_name(type_k_swa), ggml_type_name(type_v_swa),
+                    ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+            type_k_swa = params.type_k;
+            type_v_swa = params.type_v;
+        }
+
         return new llama_kv_cache_dsa_iswa(
-                *this, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
+                *this, params.no_alloc, params.type_k, params.type_v, type_k_swa, type_v_swa, !cparams.flash_attn,
                 cparams.offload_kqv, params.swa_full, cparams.kv_unified,
                 cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
                 filter_mla, filter_lid, nullptr,
