@@ -2248,6 +2248,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.loop_cd_omega               = params.loop_cd_omega;
     mparams.loop_cd_ref                 = params.loop_cd_ref;
     mparams.loop_cd_think_only          = params.loop_cd_think_only;
+    mparams.vmm_swappable               = params.mmproj_vram_swap;
 
     return mparams;
 }

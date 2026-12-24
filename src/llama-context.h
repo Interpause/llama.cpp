@@ -59,6 +59,8 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    void sched_release_buffers();
+
     void synchronize();
 
     const llama_model   & get_model()   const;

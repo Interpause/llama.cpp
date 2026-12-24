@@ -379,6 +379,7 @@ extern "C" {
         float        loop_cd_omega;     // LoopCD-Hidden weight (< 0 = adapter default, 0 = disabled)
         enum llama_loop_cd_ref loop_cd_ref; // LoopCD reference pass (auto/prev/first)
         bool         loop_cd_think_only;    // gate LoopCD to <think>...</think> spans (default: true)
+        bool         vmm_swappable;         // allocate GPU weight buffers via swappable CUDA VMM chunks
     };
 
     struct llama_sampler_seq_config {
@@ -588,6 +589,15 @@ extern "C" {
                         const char * path_model);
 
     LLAMA_API void llama_model_free(struct llama_model * model);
+
+    // evict up to bytes_to_free of swappable VMM weight chunks on dev (tail first); returns bytes evicted
+    LLAMA_API size_t llama_model_vmm_evict(struct llama_model * model, ggml_backend_dev_t dev, size_t bytes_to_free);
+    // restore all evicted VMM weight chunks of model; returns false on OOM
+    LLAMA_API bool   llama_model_vmm_restore(struct llama_model * model);
+    // total bytes of model weights currently evicted from VRAM
+    LLAMA_API size_t llama_model_vmm_evicted_bytes(const struct llama_model * model);
+    // release compute scheduler buffers and unused backend scratch pools (marks sched for re-reserve)
+    LLAMA_API void   llama_context_release_compute_buffers(struct llama_context * ctx);
 
     LLAMA_API struct llama_context * llama_init_from_model(
                      struct llama_model * model,

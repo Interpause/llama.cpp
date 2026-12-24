@@ -9,6 +9,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
+#include "server-mtmd-swap.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
@@ -345,6 +346,19 @@ struct server_slot {
     // multimodal
     mtmd_context * mctx = nullptr;
     server_mbatch mbatch;
+    std::vector<server_mbatch> mbatches;
+
+    const server_mbatch * find_pre_encoded_mbatch(size_t idx) const {
+        if (mbatch.contains(idx)) {
+            return &mbatch;
+        }
+        for (const auto & b : mbatches) {
+            if (b.contains(idx)) {
+                return &b;
+            }
+        }
+        return nullptr;
+    }
 
     struct tts_ctx {
         mtmd_helper::gen_audio ctx;
@@ -570,6 +584,7 @@ struct server_slot {
 
         // clear multimodal state
         mbatch = {};
+        mbatches.clear();
 
         tts.reset();
 
@@ -1070,20 +1085,29 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, size_t idx, size_t & n_tokens_out, bool allow_direct_encode = true) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
-    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
-        return -1;
+
+    const server_mbatch * cached = slot.find_pre_encoded_mbatch(idx);
+    if (!cached) {
+        if (!allow_direct_encode) {
+            SLT_ERR(slot, "missing pre-encoded mtmd embeddings for chunk idx = %zu\n", idx);
+            return -1;
+        }
+        if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+            return -1;
+        }
+        cached = &mbatch;
     }
 
     const llama_pos pos = slot.prompt.tokens.pos_next();
     struct cb_data_t {
         const server_slot & slot;
         server_media media;
-    } data = { slot, { mbatch, chunk.get(), pos, mtmd_decode_use_mrope(mctx) } };
+    } data = { slot, { *cached, chunk.get(), pos, mtmd_decode_use_mrope(mctx) } };
 
     static mtmd_helper_post_decode_range_callback cb = [](int32_t offset, int32_t n, void * user_data) {
         const auto & data = *static_cast<cb_data_t *>(user_data);
@@ -1102,7 +1126,7 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 
     llama_pos new_n_past;
     n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
-    return mtmd_helper_decode_batch_chunk(mctx, slot.ctx_tgt, chunk.get(), mbatch.batch.get(), pos, slot.id,
+    return mtmd_helper_decode_batch_chunk(mctx, slot.ctx_tgt, chunk.get(), cached->batch.get(), pos, slot.id,
             llama_n_batch(slot.ctx_tgt), &new_n_past, slot.spec ? cb : nullptr, &data);
 }
 
@@ -1368,6 +1392,15 @@ private:
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 
+        if (params_base.mmproj_vram_swap) {
+            if (!has_mmproj) {
+                SRV_WRN("%s", "--mmproj-vram-swap is set but no mmproj is configured, ignoring\n");
+                params_base.mmproj_vram_swap = false;
+            } else if (!server_mtmd_swap_validate(params_base)) {
+                return false;
+            }
+        }
+
         std::string & mmproj_path = params_base.mmproj.path;
         const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
@@ -1382,6 +1415,7 @@ private:
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
             mparams.media_marker     = media_marker.c_str();
+            mparams.vmm_swap         = params_base.mmproj_vram_swap;
             // progress callback
             mparams.progress_callback           = load_progress_callback;
             mparams.progress_callback_user_data = &load_progress_mmproj;
@@ -1398,7 +1432,7 @@ private:
 
         // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume && !params_base.mmproj_vram_swap) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -2301,6 +2335,12 @@ private:
                 send_error(task, "failed to process TTS prompt", ERROR_TYPE_SERVER);
                 return false;
             }
+        }
+
+        if (params_base.mmproj_vram_swap &&
+                (task.type == SERVER_TASK_TYPE_TRANSCRIBE_RT || task.type == SERVER_TASK_TYPE_REALTIME)) {
+            send_error(task, "realtime audio streaming is not supported with --mmproj-vram-swap", ERROR_TYPE_INVALID_REQUEST);
+            return false;
         }
 
         // realtime transcription: the rows come from the audio stream, the helper may bias some tokens
@@ -4740,6 +4780,31 @@ private:
                         }
                     }
 
+                    if (params_base.mmproj_vram_swap && input_tokens.has_mtmd) {
+                        std::vector<pending_mtmd_chunk> pending_cur;
+                        collect_uncached_media_chunks(slot, pending_cur);
+                        if (!pending_cur.empty()) {
+                            // let other multimodal slots finish STARTED prefix restore so one swap encodes all of them
+                            bool other_started = false;
+                            for (const auto & other : slots) {
+                                if (other.id != slot.id &&
+                                        other.state == SLOT_STATE_STARTED &&
+                                        other.task && other.task->tokens.has_mtmd &&
+                                        (!slot_batched || other.can_batch_with(*slot_batched)) &&
+                                        batch.size() < n_batch) {
+                                    other_started = true;
+                                    break;
+                                }
+                            }
+                            if (other_started) {
+                                return;
+                            }
+                            if (!pre_encode_mtmd_all_slots(slot)) {
+                                return;
+                            }
+                        }
+                    }
+
                     // If using an alora, there may be uncached tokens that come
                     // before the invocation sequence. When this happens, the
                     // tokens before the invocation sequence need to be
@@ -4798,7 +4863,7 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out, !params_base.mmproj_vram_swap);
                         });
 
                         if (res != 0) {
@@ -4914,6 +4979,7 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        slot.mbatches.clear();
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -4976,6 +5042,139 @@ private:
         return !llama_get_memory(ctx_tgt) || !llama_get_causal_attn(ctx_tgt);
     }
 
+    struct pending_mtmd_chunk {
+        const mtmd::input_chunk_ptr * chunk = nullptr;
+        size_t idx = 0;
+    };
+
+    static void collect_uncached_media_chunks(
+            const server_slot & slot,
+            std::vector<pending_mtmd_chunk> & out) {
+        out.clear();
+        if (!slot.task || !slot.task->tokens.has_mtmd) {
+            return;
+        }
+        const auto & input_tokens = slot.task->tokens;
+        const size_t start_idx = (size_t) slot.prompt.n_tokens();
+        const size_t end_idx = (size_t) slot.task->n_tokens();
+        if (start_idx >= end_idx) {
+            return;
+        }
+        if (input_tokens[start_idx] == LLAMA_TOKEN_NULL) {
+            const auto & first = input_tokens.find_chunk(start_idx);
+            if (slot.find_pre_encoded_mbatch(start_idx) == nullptr) {
+                out.push_back({ &first, start_idx });
+            }
+        }
+        size_t idx = start_idx;
+        while (idx < end_idx) {
+            auto [next_chunk, next_idx] = input_tokens.find_next_media_chunk(idx);
+            if (next_chunk == nullptr || next_idx >= end_idx) {
+                break;
+            }
+            if (slot.find_pre_encoded_mbatch(next_idx) == nullptr) {
+                out.push_back({ next_chunk, next_idx });
+            }
+            idx = next_idx;
+        }
+    }
+
+    // pre-encode pending media chunks across all slots waiting in PROCESSING_PROMPT in one VRAM swap window
+    // returns false if trigger_slot failed and was released
+    bool pre_encode_mtmd_all_slots(server_slot & trigger_slot) {
+        std::vector<server_mtmd_swap_batch> swap_batches;
+        std::vector<std::pair<int, std::string>> failed_slots;
+        const int trigger_id = trigger_slot.id;
+
+        for (auto & s : slots) {
+            if (s.state != SLOT_STATE_PROCESSING_PROMPT) {
+                continue;
+            }
+            std::vector<pending_mtmd_chunk> pending;
+            collect_uncached_media_chunks(s, pending);
+            if (pending.empty()) {
+                continue;
+            }
+            mtmd::batch_ptr cur;
+            size_t cur_first = 0;
+            size_t cur_last = 0;
+            auto drop_slot_batches = [&](int sid) {
+                swap_batches.erase(
+                    std::remove_if(swap_batches.begin(), swap_batches.end(),
+                        [sid](const server_mtmd_swap_batch & b) { return b.slot_id == sid; }),
+                    swap_batches.end());
+            };
+            for (const auto & p : pending) {
+                if (!cur) {
+                    cur.reset(mtmd_batch_init(mctx));
+                    if (mtmd_batch_add_chunk(cur.get(), p.chunk->get()) != 0) {
+                        drop_slot_batches(s.id);
+                        failed_slots.emplace_back(s.id, "failed to add media chunk to mtmd batch");
+                        cur.reset();
+                        break;
+                    }
+                    cur_first = p.idx;
+                    cur_last = p.idx;
+                    continue;
+                }
+                if (mtmd_batch_add_chunk(cur.get(), p.chunk->get()) != 0) {
+                    swap_batches.push_back({ s.id, std::move(cur), cur_first, cur_last, false, {} });
+                    cur.reset(mtmd_batch_init(mctx));
+                    if (mtmd_batch_add_chunk(cur.get(), p.chunk->get()) != 0) {
+                        drop_slot_batches(s.id);
+                        failed_slots.emplace_back(s.id, "failed to add media chunk to mtmd batch");
+                        cur.reset();
+                        break;
+                    }
+                    cur_first = p.idx;
+                    cur_last = p.idx;
+                } else {
+                    cur_last = p.idx;
+                }
+            }
+            if (cur) {
+                swap_batches.push_back({ s.id, std::move(cur), cur_first, cur_last, false, {} });
+            }
+        }
+
+        if (!swap_batches.empty()) {
+            queue_tasks.yield_to_queue([&]() {
+                server_mtmd_run_swap_encode(
+                    mctx, model_tgt, ctx_tgt, model_dft, ctx_dft,
+                    params_base.mmproj_vram_swap_margin, swap_batches);
+            });
+        }
+
+        for (auto & sb : swap_batches) {
+            if (sb.ok) {
+                for (auto & s : slots) {
+                    if (s.id == sb.slot_id && s.is_processing()) {
+                        s.mbatches.push_back({ std::move(sb.batch), sb.first, sb.last });
+                        break;
+                    }
+                }
+            } else {
+                failed_slots.emplace_back(sb.slot_id, sb.error);
+            }
+        }
+
+        bool trigger_ok = true;
+        for (const auto & [slot_id, err] : failed_slots) {
+            for (auto & s : slots) {
+                if (s.id == slot_id && s.is_processing()) {
+                    SLT_ERR(s, "%s\n", err.c_str());
+                    send_error(s, err, ERROR_TYPE_SERVER);
+                    s.release();
+                    if (s.id == trigger_id) {
+                        trigger_ok = false;
+                    }
+                    break;
+                }
+            }
+        }
+        return trigger_ok;
+    }
+
     // add the rest of the prompt to the batch, the mtmd chunks are added as embeddings next to the text tokens
     // the caller makes sure that it fits in the batch
     // returns false on error, the slot is then released
@@ -5001,16 +5200,22 @@ private:
 
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
 
+            const server_mbatch * cached = slot.find_pre_encoded_mbatch(cur_token_idx);
             int32_t res = 0;
-            if (!slot.mbatch.contains(cur_token_idx)) {
-                // encode on the worker thread, so we can still handle metrics tasks
-                queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
-                });
+            if (!cached) {
+                if (params_base.mmproj_vram_swap) {
+                    res = -1;
+                } else {
+                    // encode on the worker thread, so we can still handle metrics tasks
+                    queue_tasks.yield_to_queue([&]() {
+                        res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    });
+                    cached = res == 0 ? &slot.mbatch : nullptr;
+                }
             }
 
             const int32_t n_batch_before = batch.size();
-            if (res != 0 || !batch.add_media(slot.id, { slot.mbatch, chunk.get(), slot.prompt.tokens.pos_next(), mtmd_decode_use_mrope(slot.mctx) }, slot.need_embd())) {
+            if (res != 0 || !cached || !batch.add_media(slot.id, { *cached, chunk.get(), slot.prompt.tokens.pos_next(), mtmd_decode_use_mrope(slot.mctx) }, slot.need_embd())) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
                 batch.truncate(n_tokens_prev);

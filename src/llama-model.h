@@ -1055,6 +1055,10 @@ struct llama_model {
     bool no_alloc() const;
     bool no_host()  const;
 
+    size_t vmm_evict(ggml_backend_dev_t dev, size_t bytes_to_free);
+    bool   vmm_restore();
+    size_t vmm_evicted_bytes() const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode

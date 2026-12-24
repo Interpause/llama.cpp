@@ -1031,6 +1031,47 @@ void llama_context::sched_sync_family() {
     }
 }
 
+void llama_context::sched_release_buffers() {
+    llama_context * root = sched_child ? ctx_parent : this;
+    root->sched_sync_family();
+    root->synchronize();
+    for (llama_context * child : root->ctx_children) {
+        child->synchronize();
+    }
+
+    auto release_ctx = [](llama_context * ctx) {
+        if (ctx->moe_cache) {
+            ctx->moe_cache->borrow_invalidate();
+        }
+        for (ggml_backend_t backend : ctx->backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (!reg) {
+                continue;
+            }
+            if (auto fn_pool = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_release")) {
+                fn_pool(backend);
+            }
+            if (auto fn_graphs = (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_invalidate_graphs")) {
+                fn_graphs(backend);
+            }
+        }
+        ctx->sched_need_reserve = true;
+        ctx->gf_res_prev_active = nullptr;
+    };
+
+    if (root->sched) {
+        ggml_backend_sched_release_buffers(root->sched.get());
+    }
+    release_ctx(root);
+    for (llama_context * child : root->ctx_children) {
+        if (child->sched) {
+            ggml_backend_sched_reset(child->sched.get());
+        }
+        release_ctx(child);
+    }
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -5770,4 +5811,10 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_context_release_compute_buffers(struct llama_context * ctx) {
+    if (ctx) {
+        ctx->sched_release_buffers();
+    }
 }
