@@ -156,6 +156,9 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
         case GGML_TYPE_Q8_0:    return ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback, has_fusion>;
         case GGML_TYPE_TQ1_0:   return ggml_cuda_mmq_load_tiles_tq1_0<type, J, fallback>;
         case GGML_TYPE_TQ2_0:   return ggml_cuda_mmq_load_tiles_tq2_0<type, J, fallback>;
+#if !defined(GGML_USE_HIP)
+        case GGML_TYPE_PTQ1_0:  return ggml_cuda_mmq_load_tiles_ptq1_0<type, J, fallback>;
+#endif // !defined(GGML_USE_HIP)
         case GGML_TYPE_Q2_K:    return ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>;
         case GGML_TYPE_Q3_K:    return ggml_cuda_mmq_load_tiles_q3_K<type, J, fallback>;
         case GGML_TYPE_Q4_K:    return ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, has_fusion>;
