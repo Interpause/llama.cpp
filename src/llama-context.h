@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
+#include "llama-loop-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
@@ -367,6 +368,7 @@ private:
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
+    std::unique_ptr<llama_loop_think_tracker> loop_think;
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;

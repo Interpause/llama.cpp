@@ -367,6 +367,11 @@ struct cmd_params {
     std::vector<bool>                repack;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
+    std::string                      loop_adapter_path;
+    int32_t                          loop_passes;
+    float                            loop_cd_omega;
+    llama_loop_cd_ref                loop_cd_ref;
+    bool                             loop_cd_think_only;
     ggml_numa_strategy               numa;
     int                              reps;
     ggml_sched_priority              prio;
@@ -413,6 +418,11 @@ static const cmd_params cmd_params_defaults = {
     /* repack               */ { llama_model_default_params().use_extra_bufts },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
+    /* loop_adapter_path    */ "",
+    /* loop_passes          */ 0,
+    /* loop_cd_omega        */ -1.0f,
+    /* loop_cd_ref          */ LLAMA_LOOP_CD_REF_AUTO,
+    /* loop_cd_think_only   */ true,
     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
     /* reps                 */ 5,
     /* prio                 */ GGML_SCHED_PRIO_NORMAL,
@@ -535,6 +545,44 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
                 params.model.insert(params.model.end(), p.begin(), p.end());
+            } else if (arg == "--loop-adapter") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.loop_adapter_path = argv[i];
+            } else if (arg == "--loop-passes") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.loop_passes = std::stoi(argv[i]);
+            } else if (arg == "--loop-cd-omega") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.loop_cd_omega = std::stof(argv[i]);
+            } else if (arg == "--loop-cd-ref") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                std::string v = argv[i];
+                if (v == "auto") {
+                    params.loop_cd_ref = LLAMA_LOOP_CD_REF_AUTO;
+                } else if (v == "prev") {
+                    params.loop_cd_ref = LLAMA_LOOP_CD_REF_PREV;
+                } else if (v == "first") {
+                    params.loop_cd_ref = LLAMA_LOOP_CD_REF_FIRST;
+                } else {
+                    invalid_param = true;
+                    break;
+                }
+            } else if (arg == "--loop-cd-think-only") {
+                params.loop_cd_think_only = true;
+            } else if (arg == "--no-loop-cd-think-only") {
+                params.loop_cd_think_only = false;
             } else if (arg == "-hf" || arg == "-hfr" || arg == "--hf-repo") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1209,6 +1257,11 @@ struct cmd_params_instance {
     bool               repack;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
+    std::string        loop_adapter_path;
+    int32_t            loop_passes;
+    float              loop_cd_omega;
+    llama_loop_cd_ref  loop_cd_ref;
+    bool               loop_cd_think_only;
 
     llama_model_params to_llama_mparams() const {
         llama_model_params mparams = llama_model_default_params();
@@ -1224,6 +1277,11 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.no_host       = no_host;
         mparams.use_extra_bufts = repack;
+        mparams.loop_adapter_path  = loop_adapter_path.empty() ? nullptr : loop_adapter_path.c_str();
+        mparams.loop_passes        = loop_passes;
+        mparams.loop_cd_omega      = loop_cd_omega;
+        mparams.loop_cd_ref        = loop_cd_ref;
+        mparams.loop_cd_think_only = loop_cd_think_only;
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1270,6 +1328,9 @@ struct cmd_params_instance {
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
                devices == other.devices && no_host == other.no_host && repack == other.repack &&
+               loop_adapter_path == other.loop_adapter_path && loop_passes == other.loop_passes &&
+               loop_cd_omega == other.loop_cd_omega && loop_cd_ref == other.loop_cd_ref &&
+               loop_cd_think_only == other.loop_cd_think_only &&
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
@@ -1357,6 +1418,11 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .loop_adapter_path     = */ params.loop_adapter_path,
+                /* .loop_passes           = */ params.loop_passes,
+                /* .loop_cd_omega         = */ params.loop_cd_omega,
+                /* .loop_cd_ref           = */ params.loop_cd_ref,
+                /* .loop_cd_think_only    = */ params.loop_cd_think_only,
             };
             instances.push_back(instance);
         }
@@ -1395,6 +1461,11 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .loop_adapter_path     = */ params.loop_adapter_path,
+                /* .loop_passes           = */ params.loop_passes,
+                /* .loop_cd_omega         = */ params.loop_cd_omega,
+                /* .loop_cd_ref           = */ params.loop_cd_ref,
+                /* .loop_cd_think_only    = */ params.loop_cd_think_only,
             };
             instances.push_back(instance);
         }
@@ -1433,6 +1504,11 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .repack                = */ rpk,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
+                /* .loop_adapter_path     = */ params.loop_adapter_path,
+                /* .loop_passes           = */ params.loop_passes,
+                /* .loop_cd_omega         = */ params.loop_cd_omega,
+                /* .loop_cd_ref           = */ params.loop_cd_ref,
+                /* .loop_cd_think_only    = */ params.loop_cd_think_only,
             };
             instances.push_back(instance);
         }

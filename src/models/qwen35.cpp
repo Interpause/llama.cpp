@@ -28,6 +28,87 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         case 64: type = LLM_TYPE_27B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    loop_n_phys = (int) hparams.n_layer();
+    loop_n_passes = 1;
+
+    if (params.loop_adapter_path && params.loop_adapter_path[0] != '\0') {
+        loop_meta = llama_loop_adapter_read_meta(params.loop_adapter_path);
+        if (loop_meta.arch != "qwen35") {
+            throw std::runtime_error(format("qwen35: loop adapter arch '%s' does not match qwen35", loop_meta.arch.c_str()));
+        }
+        const uint32_t req_passes = params.loop_passes > 0 ? (uint32_t) params.loop_passes : loop_meta.default_passes;
+        if (req_passes < 1 || req_passes > loop_meta.max_passes) {
+            throw std::runtime_error(format("qwen35: loop passes %u out of range [1, %u]", req_passes, loop_meta.max_passes));
+        }
+        if (loop_meta.core_start >= loop_meta.core_end || loop_meta.core_end > (uint32_t) loop_n_phys) {
+            throw std::runtime_error(format("qwen35: invalid loop core [%u, %u) for %d layers",
+                loop_meta.core_start, loop_meta.core_end, loop_n_phys));
+        }
+
+        loop_n_passes      = req_passes;
+        loop_cd_omega      = params.loop_cd_omega >= 0.0f ? params.loop_cd_omega : (req_passes >= 3 ? loop_meta.default_cd_omega : 0.0f);
+        loop_cd_ref        = params.loop_cd_ref == LLAMA_LOOP_CD_REF_AUTO ? loop_meta.default_cd_ref : params.loop_cd_ref;
+        loop_cd_think_only = params.loop_cd_think_only;
+
+        if (loop_n_passes > 1) {
+            const uint32_t n_core  = loop_meta.core_end - loop_meta.core_start;
+            const uint32_t n_extra = (loop_n_passes - 1) * n_core;
+            const uint32_t n_nextn = hparams.n_layer_nextn;
+            const size_t   n_total = (size_t) loop_n_phys + n_extra + n_nextn;
+            if (n_total > LLAMA_MAX_LAYERS) {
+                throw std::runtime_error(format("qwen35: %zu loop cache slots exceed LLAMA_MAX_LAYERS (%d)", n_total, LLAMA_MAX_LAYERS));
+            }
+
+            // Preserve original MTP per-layer hparams before expanding extra core slots into [loop_n_phys, loop_n_phys + n_extra).
+            struct mtp_layer_hp {
+                uint32_t n_head;
+                uint32_t n_head_kv;
+                uint32_t n_ff;
+                uint32_t n_ff_exp;
+                uint32_t n_expert_used;
+                uint32_t is_swa;
+                uint32_t is_recr;
+            };
+            std::vector<mtp_layer_hp> mtp_hp(n_nextn);
+            for (uint32_t j = 0; j < n_nextn; ++j) {
+                const int src = loop_n_phys + (int) j;
+                mtp_hp[j] = {
+                    hparams.n_head_arr[src],
+                    hparams.n_head_kv_arr[src],
+                    hparams.n_ff_arr[src],
+                    hparams.n_ff_exp_arr[src],
+                    hparams.n_expert_used_arr[src],
+                    hparams.is_swa_impl[src],
+                    hparams.is_recr_impl[src],
+                };
+            }
+
+            hparams.n_layer_all = (uint32_t) n_total;
+
+            for (int il = loop_n_phys; il < loop_n_phys + (int) n_extra; ++il) {
+                const int p = layer_phys(il);
+                hparams.n_head_arr[il]        = hparams.n_head_arr[p];
+                hparams.n_head_kv_arr[il]     = hparams.n_head_kv_arr[p];
+                hparams.n_ff_arr[il]          = hparams.n_ff_arr[p];
+                hparams.n_ff_exp_arr[il]      = hparams.n_ff_exp_arr[p];
+                hparams.n_expert_used_arr[il] = hparams.n_expert_used_arr[p];
+                hparams.is_swa_impl[il]       = hparams.is_swa_impl[p];
+                hparams.is_recr_impl[il]      = hparams.is_recr_impl[p];
+            }
+
+            for (uint32_t j = 0; j < n_nextn; ++j) {
+                const int dst = loop_n_phys + (int) n_extra + (int) j;
+                hparams.n_head_arr[dst]        = mtp_hp[j].n_head;
+                hparams.n_head_kv_arr[dst]     = mtp_hp[j].n_head_kv;
+                hparams.n_ff_arr[dst]          = mtp_hp[j].n_ff;
+                hparams.n_ff_exp_arr[dst]      = mtp_hp[j].n_ff_exp;
+                hparams.n_expert_used_arr[dst] = mtp_hp[j].n_expert_used;
+                hparams.is_swa_impl[dst]       = mtp_hp[j].is_swa;
+                hparams.is_recr_impl[dst]      = false;
+            }
+        }
+    }
 }
 
 void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
@@ -112,36 +193,37 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, flags);
     };
 
-    auto load_block_mtp = [&](int il) {
+    auto load_block_mtp = [&](int il, int blk_id) {
         auto & layer = layers[il];
 
         // MTP block looks like a full-attention Qwen3.5 decoder block.
-        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", il), { n_embd }, mtp_flags);
-        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), { n_embd }, mtp_flags);
+        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", blk_id), { n_embd }, mtp_flags);
+        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", blk_id), { n_embd }, mtp_flags);
 
-        create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, mtp_flags);
-        layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { n_embd_head_k * n_head, n_embd }, mtp_flags);
-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, mtp_flags);
-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, mtp_flags);
+        create_tensor_qkv(layer, blk_id, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, mtp_flags);
+        layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", blk_id), { n_embd_head_k * n_head, n_embd }, mtp_flags);
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", blk_id), { n_embd_head_k }, mtp_flags);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", blk_id), { n_embd_head_k }, mtp_flags);
 
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, mtp_flags);
-        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {  n_ff, n_embd}, mtp_flags);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, mtp_flags);
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", blk_id), {n_embd,   n_ff}, mtp_flags);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", blk_id), {  n_ff, n_embd}, mtp_flags);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", blk_id), {n_embd,   n_ff}, mtp_flags);
 
         // NextN-specific tensors that define the MTP block.
-        layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", il), { 2 * n_embd, n_embd }, mtp_flags);
-        layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", il), { n_embd },              mtp_flags);
-        layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", il), { n_embd },              mtp_flags);
-        layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", il), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
-        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab_out }, mtp_flags|TENSOR_NOT_REQUIRED);
-        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
+        layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", blk_id), { 2 * n_embd, n_embd }, mtp_flags);
+        layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", blk_id), { n_embd },              mtp_flags);
+        layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", blk_id), { n_embd },              mtp_flags);
+        layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", blk_id), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
+        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", blk_id), { n_embd, n_vocab_out }, mtp_flags|TENSOR_NOT_REQUIRED);
+        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", blk_id), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
     };
 
-    for (int i = 0; i < n_layer; ++i) {
+    const int n_phys = loop_n_phys > 0 ? loop_n_phys : n_layer;
+    for (int i = 0; i < n_phys; ++i) {
         load_block_trunk(i, trunk_flags);
     }
     for (int i = n_layer; i < n_layer_all; ++i) {
-        load_block_mtp(i);
+        load_block_mtp(i, n_phys + (i - n_layer));
     }
 }
 
@@ -157,9 +239,42 @@ llama_memory_i * llama_model_qwen35::create_memory(const llama_memory_params & p
     return llama_model_base::create_memory(params, cparams);
 }
 
+void llama_model_qwen35::post_arch_tensors(llama_model_loader &) {
+    if (loop_n_passes <= 1) {
+        return;
+    }
+
+    const int n_layer     = (int) hparams.n_layer();
+    const int n_layer_all = (int) hparams.n_layer_all;
+
+    // Copy MTP dev_layer entries backwards before extra core slots overwrite [loop_n_phys, n_layer).
+    for (int j = n_layer_all - n_layer - 1; j >= 0; --j) {
+        sync_dev_layer(n_layer + j, loop_n_phys + j);
+    }
+    for (int il = loop_n_phys; il < n_layer; ++il) {
+        const int p = layer_phys(il);
+        layers[il] = layers[p];
+        sync_dev_layer(il, p);
+    }
+
+    loop_adapter = llama_loop_adapter_load(
+        params.loop_adapter_path,
+        loop_meta,
+        loop_n_passes,
+        loop_cd_omega,
+        loop_cd_ref,
+        loop_cd_think_only,
+        vocab,
+        dev_layer((int) loop_meta.core_start),
+        params.no_alloc);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
+    }
+    if (loop_adapter != nullptr) {
+        return build_loop_graph(params);
     }
     return std::make_unique<graph>(params);
 }

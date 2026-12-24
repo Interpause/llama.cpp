@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-model.h"
+#include "llama-loop-adapter.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 
@@ -3083,9 +3084,30 @@ struct llama_model_qwen35 : public llama_model_base {
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
+    void post_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override {
+        return loop_n_passes > 1 ? 32u + 16u * (loop_n_passes - 1) : 32u;
+    }
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
     memory_layers get_memory_layers(const llama_memory_params &, const llama_cparams &) const override { return get_memory_layers_trunk(); }
+    const llama_loop_adapter * get_loop_adapter() const override {
+        return loop_adapter.get();
+    }
+
+    int layer_phys(int il) const {
+        if (loop_n_passes <= 1 || il < loop_n_phys) {
+            return il;
+        }
+        return (int) loop_meta.core_start + (il - loop_n_phys) % (int) (loop_meta.core_end - loop_meta.core_start);
+    }
+
+    int loop_n_phys = 0;
+    uint32_t loop_n_passes = 1;
+    float loop_cd_omega = 0.0f;
+    llama_loop_cd_ref loop_cd_ref = LLAMA_LOOP_CD_REF_PREV;
+    bool loop_cd_think_only = true;
+    llama_loop_adapter_meta loop_meta;
+    std::unique_ptr<llama_loop_adapter> loop_adapter;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -3118,6 +3140,8 @@ struct llama_model_qwen35 : public llama_model_base {
                             int   il);
     };
 
+    struct graph_loop;
+
     struct graph_mtp : public llm_graph_context {
         graph_mtp(const llm_graph_params & params);
     };
@@ -3125,6 +3149,7 @@ struct llama_model_qwen35 : public llama_model_base {
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+    std::unique_ptr<llm_graph_context> build_loop_graph(const llm_graph_params & params) const;
 };
 
 // joint decision head of clef, on top of the final hidden states of a backbone evaluated without memory
