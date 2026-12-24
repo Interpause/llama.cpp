@@ -286,3 +286,25 @@ static __device__ int no_device_code(
 #else
 #define NO_DEVICE_CODE //GGML_ABORT("NO_DEVICE_CODE not valid in host code.")
 #endif // __CUDA_ARCH__
+
+static int ggml_cuda_env_tristate(const char * name) {
+    const char * e = getenv(name);
+    return e == nullptr ? -1 : (atoi(e) != 0 ? 1 : 0);
+}
+
+// GGML_CUDA_PREFILL_OPT: byte-identical prefill paths (GDN_L8P, FWHT_MMQ).
+// Unset: on for measured NVIDIA architectures including Ada (cc 890).
+static bool ggml_cuda_prefill_opt(const int cc) {
+    static const int env = ggml_cuda_env_tristate("GGML_CUDA_PREFILL_OPT");
+    return env >= 0 ?
+               env == 1 :
+               GGML_CUDA_CC_IS_NVIDIA(cc) && (cc == GGML_CUDA_CC_AMPERE || cc == GGML_CUDA_CC_ADA_LOVELACE ||
+                                              (cc >= GGML_CUDA_CC_HOPPER && cc <= 1000) ||
+                                              (cc >= GGML_CUDA_CC_BLACKWELL && cc < 1300));
+}
+
+// GGML_CUDA_BATCH_INVARIANT=1: prefer kernels whose per-column arithmetic does not depend on batch size.
+static inline bool ggml_cuda_batch_invariant() {
+    static const bool enabled = getenv("GGML_CUDA_BATCH_INVARIANT") != nullptr;
+    return enabled;
+}

@@ -192,6 +192,12 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
 static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() {
     constexpr ggml_cuda_mmq_sram_layout sram_layout = ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1);
+#if !defined(GGML_USE_HIP)
+    if constexpr (type == GGML_TYPE_PTQ1_0) {
+        static_assert(sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, "PTQ1_0 uses the Q8_0 SRAM layout");
+        return ggml_cuda_mmq_vec_dot_ptq1_0_q8_1<type, J, fallback>;
+    } else
+#endif // !defined(GGML_USE_HIP)
     if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_0) {
         return ggml_cuda_mmq_vec_dot_q4_0_q8_1<type, J, fallback>;
     } else if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1) {
