@@ -34,7 +34,29 @@ common_chat_params muse_dialect::init(
         const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto may_call_tools      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && !has_response_format;
+
+    // the template has no "none" level and defaults to the highest one, so use the lowest when thinking is disabled
+    const bool thinking_off = !inputs.enable_thinking;
+    std::optional<json> additional_context;
+    if (thinking_off) {
+        const bool has_extra = inputs.extra_context.is_object();
+        json ctx = json::object();
+        if (tmpl.source().find("disable_reasoning") != std::string::npos &&
+                !(has_extra && inputs.extra_context.contains("disable_reasoning"))) {
+            ctx["disable_reasoning"] = true;
+        }
+        if (!(has_extra && inputs.extra_context.contains("reasoning_effort"))) {
+            ctx["reasoning_effort"] = "low";
+        }
+        if (!ctx.empty()) {
+            additional_context = std::move(ctx);
+        }
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, additional_context);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -56,6 +78,14 @@ common_chat_params muse_dialect::init(
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
     };
 
+    // open the final message for the model so the turn cannot start with to=self; skipped when a tool call is possible
+    const bool prefill_user = thinking_off && inputs.add_generation_prompt && !inputs.has_continuation() && !may_call_tools;
+    if (prefill_user) {
+        const std::string header = " to=user<|message|>";
+        data.generation_prompt += header;
+        data.prompt.append(header);
+    }
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -69,10 +99,9 @@ common_chat_params muse_dialect::init(
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    // tool_choice none keeps the tools in the prompt, so the grammar must stop the model from calling one unless the caller supplied a custom grammar
     // Constrained grammar whenever tools are offered or a response format is requested.
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || (has_tools && (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE || inputs.grammar.empty()));
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
@@ -81,7 +110,7 @@ common_chat_params muse_dialect::init(
         auto start       = p.rule("start", start_token + p.literal("assistant"));
 
         if (!extract_reasoning && !include_grammar) {
-            return start + p.content(p.rest());
+            return (prefill_user ? start + p.literal(" to=user") + message : start) + p.content(p.rest());
         }
 
         if (extract_reasoning) {
@@ -93,7 +122,7 @@ common_chat_params muse_dialect::init(
 
         auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
 
-        auto aside = p.rule("aside", analysis | preamble);
+        auto aside = p.rule("aside", thinking_off ? preamble : (analysis | preamble));
 
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
@@ -172,7 +201,7 @@ common_chat_params muse_dialect::init(
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
                 // Limit to a single analysis channel before a tool call.
-                return p.optional(start + analysis) + tool_calls;
+                return (thinking_off ? p.eps() : p.optional(start + analysis)) + tool_calls;
             }
 
             auto trailing_calls = p.optional(eom + tool_calls);
